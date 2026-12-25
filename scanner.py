@@ -1,5 +1,6 @@
 import os
 import time
+import random
 import logging
 from datetime import datetime, timezone, timedelta
 import requests
@@ -14,12 +15,22 @@ ALPACA_FEED = os.getenv("ALPACA_FEED", "iex").strip()
 TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-# إعدادات الفحص التلقائي لأسهم البني ستوك
+# بنك احتياطي لأسهم البني ستوك النشطة عند تعذر snapshots أو خلو WATCH_SYMBOLS
+DEFAULT_PENNY_POOL = [
+    "SOFI", "MARA", "RIOT", "PLTR", "NIO", "LCID", "PLUG", "SNDL", "TLRY", "CLOV",
+    "NKLA", "MULN", "FFIE", "SIRI", "SNAP", "HOOD", "RIVN", "CHPT", "SPCE", "BBAI",
+    "SOUN", "LUNR", "JOBY", "ACHR", "IONQ", "RGTI", "KULR", "MVST", "GOEV", "WKHS",
+    "OPEN", "UPST", "AFRM", "RUN", "CIFR", "HUT", "BITF", "CLSK", "BTBT", "IREN",
+]
+
+# إعدادات الفحص التلقائي والعشوائي
 PENNY_MIN_PRICE = float(os.getenv("PENNY_MIN_PRICE", "0.15"))
 PENNY_MAX_PRICE = float(os.getenv("PENNY_MAX_PRICE", "5.00"))
 PENNY_MIN_DAY_VOL = float(os.getenv("PENNY_MIN_DAY_VOL", "500000"))
 PENNY_MIN_CHG_PCT = float(os.getenv("PENNY_MIN_CHG_PCT", "8.0"))
 MAX_SCAN_SYMBOLS = int(os.getenv("MAX_SCAN_SYMBOLS", "40"))
+RANDOM_SCAN_COUNT = int(os.getenv("RANDOM_SCAN_COUNT", "15"))
+RANDOM_SEED_PER_CYCLE = os.getenv("RANDOM_SHUFFLE", "true").lower() == "true"
 
 # شروط السيولة وجودة القفزة
 MIN_LIQ_IN_USD = float(os.getenv("MIN_LIQ_IN_USD", "150000"))
@@ -29,6 +40,7 @@ MIN_JUMP_QUALITY = float(os.getenv("MIN_JUMP_QUALITY", "70.0"))
 MAX_STRETCH_PCT = float(os.getenv("MAX_STRETCH_PCT", "35.0"))
 REQUIRE_ABOVE_VWAP = os.getenv("REQUIRE_ABOVE_VWAP", "true").lower() == "true"
 BLOCK_OVEREXTENDED = os.getenv("BLOCK_OVEREXTENDED", "true").lower() == "true"
+ALLOW_OFFHOURS_TEST = os.getenv("ALLOW_OFFHOURS_TEST", "false").lower() == "true"
 
 # أوزان جودة القفزة (مجموعها 100)
 W_FLOW = float(os.getenv("W_FLOW", "30.0"))
@@ -52,28 +64,35 @@ def _alpaca_headers() -> dict[str, str]:
     }
 
 
-def discover_penny_candidates() -> list[str]:
-    """يستخرج المرشحين من لقطات السوق في Alpaca مع تمرير symbols لتفادي خطأ 400."""
-    if not ALPACA_KEY or not ALPACA_SECRET:
-        return []
-
-    fallback = [
+def _get_pool_symbols() -> list[str]:
+    env_syms = [
         s.strip().upper()
         for s in os.getenv("WATCH_SYMBOLS", "").split(",")
         if s.strip()
     ]
+    merged = list(dict.fromkeys(env_syms + DEFAULT_PENNY_POOL))
+    return merged
+
+
+def discover_penny_candidates() -> list[str]:
+    """يستخرج المرشحين تلقائياً ثم يختار عينة عشوائية في كل دورة."""
+    pool = _get_pool_symbols()
+    if not ALPACA_KEY or not ALPACA_SECRET:
+        return _pick_random_sample(pool)
 
     url = f"{ALPACA_DATA_URL}/v2/stocks/snapshots"
-    params = {"feed": ALPACA_FEED}
-    if fallback:
-        params["symbols"] = ",".join(fallback[:200])
+    params = {"feed": ALPACA_FEED, "symbols": ",".join(pool[:200])}
 
-    resp = requests.get(url, headers=_alpaca_headers(), params=params, timeout=20)
-    if resp.status_code == 400:
-        logging.warning("Alpaca snapshots returned 400; using WATCH_SYMBOLS fallback (%d).", len(fallback))
-        return fallback[:MAX_SCAN_SYMBOLS]
-    resp.raise_for_status()
-    snaps = resp.json() or {}
+    try:
+        resp = requests.get(url, headers=_alpaca_headers(), params=params, timeout=20)
+        if resp.status_code == 400:
+            logging.warning("Alpaca snapshots returned 400; using random pool fallback (%d).", len(pool))
+            return _pick_random_sample(pool)
+        resp.raise_for_status()
+        snaps = resp.json() or {}
+    except Exception as exc:
+        logging.warning("Snapshots request failed (%s); using random pool fallback.", exc)
+        return _pick_random_sample(pool)
 
     scored: list[tuple[float, str]] = []
     for sym, snap in snaps.items():
@@ -100,14 +119,29 @@ def discover_penny_candidates() -> list[str]:
         scored.append((rank_score, sym.upper()))
 
     scored.sort(key=lambda x: x[0], reverse=True)
-    result = [sym for _, sym in scored[:MAX_SCAN_SYMBOLS]]
-    return result if result else fallback[:MAX_SCAN_SYMBOLS]
+    candidates = [sym for _, sym in scored[:MAX_SCAN_SYMBOLS]]
+
+    if not candidates:
+        return _pick_random_sample(pool)
+
+    return _pick_random_sample(candidates)
+
+
+def _pick_random_sample(symbols: list[str]) -> list[str]:
+    if not symbols:
+        return []
+    if not RANDOM_SEED_PER_CYCLE:
+        return symbols[:RANDOM_SCAN_COUNT]
+    k = min(len(symbols), max(1, RANDOM_SCAN_COUNT))
+    picked = random.sample(symbols, k=k)
+    logging.info("Randomly selected %d symbols: %s", len(picked), ",".join(picked))
+    return picked
 
 
 def fetch_bars_5m(symbols: list[str]) -> dict[str, list[dict]]:
     if not symbols or not ALPACA_KEY or not ALPACA_SECRET:
         return {}
-    start_dt = (datetime.now(timezone.utc) - timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    start_dt = (datetime.now(timezone.utc) - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
     url = f"{ALPACA_DATA_URL}/v2/stocks/bars"
     params = {
         "symbols": ",".join(symbols),
@@ -124,7 +158,7 @@ def fetch_bars_5m(symbols: list[str]) -> dict[str, list[dict]]:
 
 
 def calc_inflow_metrics(symbol: str, bars: list[dict]) -> dict | None:
-    if len(bars) < 6:
+    if len(bars) < 2:
         return None
     last = bars[-1]
     prev_bars = bars[-21:-1] if len(bars) > 21 else bars[:-1]
@@ -160,7 +194,6 @@ def calc_inflow_metrics(symbol: str, bars: list[dict]) -> dict | None:
     stretch_pct = ((close_px - vwap) / vwap * 100.0) if vwap > 0 else 0.0
     overextended = stretch_pct > MAX_STRETCH_PCT
 
-    # مكونات جودة القفزة (0 - 100)
     flow_ratio = min(1.0, liq_in_usd / max(MIN_LIQ_IN_USD * 2.0, 1.0))
     net_bonus = 0.25 if net_flow_usd > 0 else 0.0
     c_flow = min(100.0, (flow_ratio * 0.75 + net_bonus) * 100.0)
@@ -239,7 +272,6 @@ def send_telegram(text: str, chat_id: str | None = None) -> None:
 
 
 def poll_telegram_commands() -> None:
-    """يدعم أمر /top لعرض أفضل الأسهم حسب جودة القفزة من آخر فحص."""
     global _tg_offset
     if not TG_TOKEN:
         return
@@ -261,7 +293,7 @@ def poll_telegram_commands() -> None:
             if not _latest_ranked:
                 send_telegram("⏳ لا توجد نتائج مصنفة بعد، انتظر دورة الفحص القادمة.", chat_id=chat_id)
                 continue
-            lines = ["🏆 <b>أفضل أسهم البني حسب جودة القفزة</b>"]
+            lines = ["🏆 <b>أفضل أسهم البني حسب جودة القفزة (عينة عشوائية)</b>"]
             for idx, item in enumerate(_latest_ranked[:5], start=1):
                 lines.append(
                     f"{idx}. <code>{item['symbol']}</code> | جودة: <b>{item['jump_quality']:.1f}/100</b> "
@@ -284,7 +316,7 @@ def scan_once() -> int:
     global _latest_ranked
     candidates = discover_penny_candidates()
     if not candidates:
-        logging.info("No penny candidates matched discovery filters.")
+        logging.info("No candidates available for random scan.")
         return 0
 
     bars_map = fetch_bars_5m(candidates)
@@ -323,7 +355,7 @@ def scan_once() -> int:
 
         vwap_tag = "فوق VWAP ✅" if m["above_vwap"] else "تحت VWAP ⚠️"
         msg = (
-            f"🚀 <b>قفزة سيولة عالية الجودة</b> | <code>{sym}</code>\n"
+            f"🎲 <b>فحص تلقائي عشوائي | سيولة عالية الجودة</b> | <code>{sym}</code>\n"
             f"• الجودة: <b>{m['jump_quality']:.1f}/100</b> ({m['grade']})\n"
             f"• السعر: <b>{m['close']:.4f}$</b> ({vwap_tag} | تمدد {m['stretch_pct']:+.1f}%)\n"
             f"• السيولة الداخلة: <b>{fmt_usd(m['liq_in_usd'])}</b>\n"
@@ -335,18 +367,27 @@ def scan_once() -> int:
         send_telegram(msg)
         _last_alerted[sym] = now
         sent += 1
-        logging.info(
-            "Quality alert sent for %s (quality=%.1f, liq_in=%.0f)",
-            sym,
-            m["jump_quality"],
-            m["liq_in_usd"],
-        )
+        logging.info("Random alert sent for %s (quality=%.1f)", sym, m["jump_quality"])
+
+    if sent == 0 and ALLOW_OFFHOURS_TEST and metrics_list:
+        top = metrics_list[0]
+        sym = top["symbol"]
+        if now - _last_alerted.get("__offhours__", 0.0) >= ALERT_COOLDOWN_SEC:
+            msg = (
+                f"🧪 <b>اختبار خارج السوق (عشوائي)</b> | <code>{sym}</code>\n"
+                f"• الجودة: <b>{top['jump_quality']:.1f}/100</b> ({top['grade']})\n"
+                f"• السعر: <b>{top['close']:.4f}$</b> | السيولة: <b>{fmt_usd(top['liq_in_usd'])}</b>\n"
+                f"• RVOL: <b>{top['rvol']:.2f}x</b> | نسبة الشراء: <b>{top['buy_ratio'] * 100:.1f}%</b>"
+            )
+            send_telegram(msg)
+            _last_alerted["__offhours__"] = now
+            sent = 1
 
     return sent
 
 
 def run_loop() -> None:
-    logging.info("Quality-based auto penny inflow scanner started.")
+    logging.info("Random auto penny inflow scanner started.")
     while True:
         try:
             scan_once()
