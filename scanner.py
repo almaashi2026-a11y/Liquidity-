@@ -53,12 +53,25 @@ def _alpaca_headers() -> dict[str, str]:
 
 
 def discover_penny_candidates() -> list[str]:
-    """يستخرج تلقائياً أنشط أسهم البني الصاعدة من لقطات السوق في Alpaca."""
+    """يستخرج المرشحين من لقطات السوق في Alpaca مع تمرير symbols لتفادي خطأ 400."""
     if not ALPACA_KEY or not ALPACA_SECRET:
         return []
+
+    fallback = [
+        s.strip().upper()
+        for s in os.getenv("WATCH_SYMBOLS", "").split(",")
+        if s.strip()
+    ]
+
     url = f"{ALPACA_DATA_URL}/v2/stocks/snapshots"
-    params = {"feed": ALPACA_FEED, "limit": 1000}
+    params = {"feed": ALPACA_FEED}
+    if fallback:
+        params["symbols"] = ",".join(fallback[:200])
+
     resp = requests.get(url, headers=_alpaca_headers(), params=params, timeout=20)
+    if resp.status_code == 400:
+        logging.warning("Alpaca snapshots returned 400; using WATCH_SYMBOLS fallback (%d).", len(fallback))
+        return fallback[:MAX_SCAN_SYMBOLS]
     resp.raise_for_status()
     snaps = resp.json() or {}
 
@@ -87,7 +100,8 @@ def discover_penny_candidates() -> list[str]:
         scored.append((rank_score, sym.upper()))
 
     scored.sort(key=lambda x: x[0], reverse=True)
-    return [sym for _, sym in scored[:MAX_SCAN_SYMBOLS]]
+    result = [sym for _, sym in scored[:MAX_SCAN_SYMBOLS]]
+    return result if result else fallback[:MAX_SCAN_SYMBOLS]
 
 
 def fetch_bars_5m(symbols: list[str]) -> dict[str, list[dict]]:
