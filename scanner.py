@@ -21,16 +21,28 @@ PENNY_MIN_DAY_VOL = float(os.getenv("PENNY_MIN_DAY_VOL", "500000"))
 PENNY_MIN_CHG_PCT = float(os.getenv("PENNY_MIN_CHG_PCT", "8.0"))
 MAX_SCAN_SYMBOLS = int(os.getenv("MAX_SCAN_SYMBOLS", "40"))
 
-# شروط السيولة القوية الداخلة
+# شروط السيولة وجودة القفزة
 MIN_LIQ_IN_USD = float(os.getenv("MIN_LIQ_IN_USD", "150000"))
 MIN_RVOL = float(os.getenv("MIN_RVOL", "2.0"))
 MIN_BUY_RATIO = float(os.getenv("MIN_BUY_RATIO", "0.62"))
+MIN_JUMP_QUALITY = float(os.getenv("MIN_JUMP_QUALITY", "70.0"))
+MAX_STRETCH_PCT = float(os.getenv("MAX_STRETCH_PCT", "35.0"))
 REQUIRE_ABOVE_VWAP = os.getenv("REQUIRE_ABOVE_VWAP", "true").lower() == "true"
+BLOCK_OVEREXTENDED = os.getenv("BLOCK_OVEREXTENDED", "true").lower() == "true"
+
+# أوزان جودة القفزة (مجموعها 100)
+W_FLOW = float(os.getenv("W_FLOW", "30.0"))
+W_VWAP = float(os.getenv("W_VWAP", "20.0"))
+W_DELTA = float(os.getenv("W_DELTA", "20.0"))
+W_RVOL = float(os.getenv("W_RVOL", "15.0"))
+W_STRETCH = float(os.getenv("W_STRETCH", "15.0"))
 
 ALERT_COOLDOWN_SEC = int(os.getenv("ALERT_COOLDOWN_SEC", "900"))
 POLL_INTERVAL_SEC = int(os.getenv("POLL_INTERVAL_SEC", "60"))
 
 _last_alerted: dict[str, float] = {}
+_latest_ranked: list[dict] = []
+_tg_offset: int = 0
 
 
 def _alpaca_headers() -> dict[str, str]:
@@ -71,7 +83,6 @@ def discover_penny_candidates() -> list[str]:
         if chg_pct < PENNY_MIN_CHG_PCT:
             continue
 
-        # ترتيب حسب زخم الدولار (التغير × حجم اليوم)
         rank_score = chg_pct * (day_vol / 1_000_000.0)
         scored.append((rank_score, sym.upper()))
 
@@ -98,7 +109,7 @@ def fetch_bars_5m(symbols: list[str]) -> dict[str, list[dict]]:
     return data.get("bars", {}) or {}
 
 
-def calc_inflow_metrics(bars: list[dict]) -> dict | None:
+def calc_inflow_metrics(symbol: str, bars: list[dict]) -> dict | None:
     if len(bars) < 6:
         return None
     last = bars[-1]
@@ -131,10 +142,58 @@ def calc_inflow_metrics(bars: list[dict]) -> dict | None:
     avg_vol = sum(float(b.get("v", 0.0)) for b in prev_bars) / max(1, len(prev_bars))
     rvol = vol / avg_vol if avg_vol > 0 else 0.0
 
+    above_vwap = close_px >= vwap
+    stretch_pct = ((close_px - vwap) / vwap * 100.0) if vwap > 0 else 0.0
+    overextended = stretch_pct > MAX_STRETCH_PCT
+
+    # مكونات جودة القفزة (0 - 100)
+    flow_ratio = min(1.0, liq_in_usd / max(MIN_LIQ_IN_USD * 2.0, 1.0))
+    net_bonus = 0.25 if net_flow_usd > 0 else 0.0
+    c_flow = min(100.0, (flow_ratio * 0.75 + net_bonus) * 100.0)
+
+    c_vwap = 100.0 if above_vwap else 20.0
+    c_delta = min(100.0, max(0.0, (adj_ratio - 0.45) / 0.50) * 100.0)
+    c_rvol = min(100.0, (rvol / max(MIN_RVOL * 1.5, 0.1)) * 100.0)
+
+    if stretch_pct <= 0:
+        c_stretch = 65.0
+    elif stretch_pct <= MAX_STRETCH_PCT:
+        c_stretch = 100.0 - (stretch_pct / MAX_STRETCH_PCT) * 35.0
+    else:
+        c_stretch = max(0.0, 35.0 - (stretch_pct - MAX_STRETCH_PCT) * 2.0)
+
+    w_sum = max(1.0, W_FLOW + W_VWAP + W_DELTA + W_RVOL + W_STRETCH)
+    jump_quality = (
+        c_flow * W_FLOW
+        + c_vwap * W_VWAP
+        + c_delta * W_DELTA
+        + c_rvol * W_RVOL
+        + c_stretch * W_STRETCH
+    ) / w_sum
+
+    components = {
+        "تدفق": c_flow,
+        "VWAP": c_vwap,
+        "دلتا": c_delta,
+        "RVOL": c_rvol,
+        "تمدد": c_stretch,
+    }
+    weakest = min(components, key=components.get)
+
+    if jump_quality >= 85:
+        grade = "ممتازة 🔥"
+    elif jump_quality >= 75:
+        grade = "جيدة ✅"
+    else:
+        grade = "مقبولة ⚡"
+
     return {
+        "symbol": symbol,
         "close": close_px,
         "vwap": vwap,
-        "above_vwap": close_px >= vwap,
+        "above_vwap": above_vwap,
+        "stretch_pct": stretch_pct,
+        "overextended": overextended,
         "vol": vol,
         "buy_ratio": adj_ratio,
         "delta": delta,
@@ -142,23 +201,59 @@ def calc_inflow_metrics(bars: list[dict]) -> dict | None:
         "liq_out_usd": liq_out_usd,
         "net_flow_usd": net_flow_usd,
         "rvol": rvol,
+        "jump_quality": jump_quality,
+        "grade": grade,
+        "weakest": weakest,
         "bar_ts": last.get("t", ""),
     }
 
 
-def send_telegram(text: str) -> None:
-    if not TG_TOKEN or not TG_CHAT_ID:
+def send_telegram(text: str, chat_id: str | None = None) -> None:
+    target_chat = (chat_id or TG_CHAT_ID).strip()
+    if not TG_TOKEN or not target_chat:
         logging.warning("Telegram credentials missing; skipping alert.")
         return
     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
     payload = {
-        "chat_id": TG_CHAT_ID,
+        "chat_id": target_chat,
         "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
     resp = requests.post(url, json=payload, timeout=10)
     resp.raise_for_status()
+
+
+def poll_telegram_commands() -> None:
+    """يدعم أمر /top لعرض أفضل الأسهم حسب جودة القفزة من آخر فحص."""
+    global _tg_offset
+    if not TG_TOKEN:
+        return
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates"
+    params = {"offset": _tg_offset, "timeout": 1}
+    resp = requests.get(url, params=params, timeout=10)
+    resp.raise_for_status()
+    updates = (resp.json() or {}).get("result", []) or []
+
+    for upd in updates:
+        _tg_offset = int(upd["update_id"]) + 1
+        msg = upd.get("message") or {}
+        text = (msg.get("text") or "").strip().lower()
+        chat_id = str((msg.get("chat") or {}).get("id") or "")
+        if not chat_id:
+            continue
+
+        if text.startswith("/top"):
+            if not _latest_ranked:
+                send_telegram("⏳ لا توجد نتائج مصنفة بعد، انتظر دورة الفحص القادمة.", chat_id=chat_id)
+                continue
+            lines = ["🏆 <b>أفضل أسهم البني حسب جودة القفزة</b>"]
+            for idx, item in enumerate(_latest_ranked[:5], start=1):
+                lines.append(
+                    f"{idx}. <code>{item['symbol']}</code> | جودة: <b>{item['jump_quality']:.1f}/100</b> "
+                    f"| سيولة: <b>{fmt_usd(item['liq_in_usd'])}</b> | RVOL: <b>{item['rvol']:.2f}x</b>"
+                )
+            send_telegram("\n".join(lines), chat_id=chat_id)
 
 
 def fmt_usd(val: float) -> str:
@@ -172,58 +267,76 @@ def fmt_usd(val: float) -> str:
 
 
 def scan_once() -> int:
+    global _latest_ranked
     candidates = discover_penny_candidates()
     if not candidates:
         logging.info("No penny candidates matched discovery filters.")
         return 0
 
     bars_map = fetch_bars_5m(candidates)
+    metrics_list: list[dict] = []
+    for sym in candidates:
+        m = calc_inflow_metrics(sym, bars_map.get(sym, []))
+        if m:
+            metrics_list.append(m)
+
+    metrics_list.sort(key=lambda x: x["jump_quality"], reverse=True)
+    _latest_ranked = metrics_list
+
     sent = 0
     now = time.time()
 
-    for sym in candidates:
-        m = calc_inflow_metrics(bars_map.get(sym, []))
-        if not m:
-            continue
-
+    for m in metrics_list:
         vwap_ok = (not REQUIRE_ABOVE_VWAP) or m["above_vwap"]
+        stretch_ok = (not BLOCK_OVEREXTENDED) or (not m["overextended"])
+
         triggered = (
             m["liq_in_usd"] >= MIN_LIQ_IN_USD
             and m["rvol"] >= MIN_RVOL
             and m["buy_ratio"] >= MIN_BUY_RATIO
             and m["net_flow_usd"] > 0
             and vwap_ok
+            and stretch_ok
+            and m["jump_quality"] >= MIN_JUMP_QUALITY
         )
         if not triggered:
             continue
 
+        sym = m["symbol"]
         last_t = _last_alerted.get(sym, 0.0)
         if now - last_t < ALERT_COOLDOWN_SEC:
             continue
 
         vwap_tag = "فوق VWAP ✅" if m["above_vwap"] else "تحت VWAP ⚠️"
         msg = (
-            f"🚀 <b>سيولة قوية داخلة (بني تلقائي)</b> | <code>{sym}</code>\n"
-            f"• السعر: <b>{m['close']:.4f}$</b> ({vwap_tag})\n"
+            f"🚀 <b>قفزة سيولة عالية الجودة</b> | <code>{sym}</code>\n"
+            f"• الجودة: <b>{m['jump_quality']:.1f}/100</b> ({m['grade']})\n"
+            f"• السعر: <b>{m['close']:.4f}$</b> ({vwap_tag} | تمدد {m['stretch_pct']:+.1f}%)\n"
             f"• السيولة الداخلة: <b>{fmt_usd(m['liq_in_usd'])}</b>\n"
             f"• صافي التدفق: <b>{fmt_usd(m['net_flow_usd'])}</b>\n"
             f"• نسبة الشراء: <b>{m['buy_ratio'] * 100:.1f}%</b> | RVOL: <b>{m['rvol']:.2f}x</b>\n"
-            f"• الدلتا: <b>{fmt_usd(m['delta'])}</b>\n"
+            f"• الدلتا: <b>{fmt_usd(m['delta'])}</b> | أضعف عامل: <b>{m['weakest']}</b>\n"
             f"• الشمعة: <code>{m['bar_ts']}</code>"
         )
         send_telegram(msg)
         _last_alerted[sym] = now
         sent += 1
-        logging.info("Penny alert sent for %s (liq_in=%.0f)", sym, m["liq_in_usd"])
+        logging.info(
+            "Quality alert sent for %s (quality=%.1f, liq_in=%.0f)",
+            sym,
+            m["jump_quality"],
+            m["liq_in_usd"],
+        )
 
     return sent
 
 
 def run_loop() -> None:
-    logging.info("Auto penny inflow scanner started.")
+    logging.info("Quality-based auto penny inflow scanner started.")
     while True:
         try:
             scan_once()
+            poll_telegram_commands()
         except Exception as exc:
             logging.exception("Scan cycle error: %s", exc)
         time.sleep(POLL_INTERVAL_SEC)
