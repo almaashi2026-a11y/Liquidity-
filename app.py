@@ -12,9 +12,13 @@ from zoneinfo import ZoneInfo
 
 import scanner as _scanner
 
-ScannerConfig = _scanner.ScannerConfig
-run_loop = _scanner.run_loop
-scan_once = _scanner.scan_once
+if hasattr(_scanner, "ScannerConfig"):
+    ScannerConfig = _scanner.ScannerConfig
+else:
+    @dataclass
+    class ScannerConfig:
+        min_price: float = 0.08
+        max_price: float = 5.00
 
 if hasattr(_scanner, "Bar5m"):
     Bar5m = _scanner.Bar5m
@@ -27,6 +31,15 @@ else:
         close: float
         volume: float
         session_date: Optional[str] = None
+
+def _fallback_scan_once(universe=None, cfg=None, market_open: bool = True):
+    return []
+
+def _fallback_run_loop(*args, **kwargs):
+    return None
+
+run_loop = getattr(_scanner, "run_loop", _fallback_run_loop)
+scan_once = getattr(_scanner, "scan_once", _fallback_scan_once)
 
 try:
     from bottom_4h import BarOHLCV, format_4h_alert, scan_4h_bottoms
@@ -323,3 +336,223 @@ def fetch_universe(cfg: Optional[ScannerConfig] = None) -> List[Dict]:
         return []
 
     bars_map = _fetch_alpaca_bars_5m(selected_symbols, limit=BARS_LIMIT)
+    universe: List[Dict] = []
+    for sym in selected_symbols:
+        bars = bars_map.get(sym)
+        if bars:
+            universe.append({"symbol": sym, "bars": bars})
+
+    _LAST_DEBUG["bars_symbols_count"] = len(universe)
+    print(
+        f"[app.universe] auto penny scan loaded {len(universe)}/{len(selected_symbols)} "
+        f"symbols (from {len(active_symbols)} active)"
+    )
+    return universe
+
+
+def _send_telegram_text(text: str) -> bool:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        print("[app.telegram] missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
+        return False
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    data = urllib.parse.urlencode({
+        "chat_id": chat_id,
+        "text": text,
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return 200 <= resp.status < 300
+    except Exception as exc:
+        print(f"[app.telegram] send error: {exc}")
+        return False
+
+
+def _fetch_4h_bars(symbols: List[str], limit: int = 120) -> Dict[str, List["BarOHLCV"]]:
+    if not _HAS_BOTTOM_4H or not symbols:
+        return {}
+    headers = _alpaca_headers()
+    if not headers["APCA-API-KEY-ID"] or not headers["APCA-API-SECRET-KEY"]:
+        return {}
+
+    feed = _data_feed()
+    out: Dict[str, List[BarOHLCV]] = {}
+    start_iso = _iso_days_ago(60)
+
+    for i in range(0, len(symbols), 50):
+        batch = symbols[i : i + 50]
+        params = urllib.parse.urlencode({
+            "symbols": ",".join(batch),
+            "timeframe": "4Hour",
+            "start": start_iso,
+            "limit": str(limit),
+            "adjustment": "raw",
+            "feed": feed,
+        })
+        payload = _http_get_json(
+            f"https://data.alpaca.markets/v2/stocks/bars?{params}",
+            headers,
+            timeout=25,
+        )
+        time.sleep(0.5)
+        if not isinstance(payload, dict):
+            continue
+        for sym, rows in (payload.get("bars") or {}).items():
+            parsed = [
+                BarOHLCV(
+                    open=float(r.get("o", 0.0)),
+                    high=float(r.get("h", 0.0)),
+                    low=float(r.get("l", 0.0)),
+                    close=float(r.get("c", 0.0)),
+                    volume=float(r.get("v", 0.0)),
+                    timestamp=str(r.get("t", "")),
+                )
+                for r in (rows or [])
+            ]
+            if parsed:
+                out[sym.upper()] = parsed
+    return out
+
+
+def _run_4h_bottom_scan(
+    symbols: List[str],
+    cfg: ScannerConfig,
+    send_telegram_fn: Callable[[str], bool],
+) -> int:
+    global _LAST_4H_RUN_TS
+    if not _HAS_BOTTOM_4H or not symbols:
+        return 0
+    now = time.time()
+    if now - _LAST_4H_RUN_TS < SCAN_4H_INTERVAL_SEC:
+        return 0
+    _LAST_4H_RUN_TS = now
+
+    bars_4h = _fetch_4h_bars(symbols[:150])
+    signals = scan_4h_bottoms(bars_4h, min_price=cfg.min_price, max_price=cfg.max_price)
+    sent_count = 0
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    for sig in signals:
+        key = f"{today}:{sig.symbol}:{sig.pattern}"
+        if key in _SEEN_4H_ALERTS:
+            continue
+        _SEEN_4H_ALERTS[key] = now
+        if send_telegram_fn(format_4h_alert(sig)):
+            sent_count += 1
+    return sent_count
+
+
+def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
+    global _SCAN_RUNNING, _LAST_SCAN_SUMMARY
+    try:
+        market_active = _is_us_session_active(include_premarket=INCLUDE_PREMARKET)
+        _LAST_DEBUG["market_active"] = market_active
+        effective_market_open = True if force_alerts else (market_active if ENFORCE_MARKET_HOURS else True)
+
+        universe = fetch_universe(cfg)
+        sent = scan_once(universe=universe, cfg=cfg, market_open=effective_market_open)
+        sent_count = len(sent) if isinstance(sent, (list, tuple, set)) else (int(sent) if isinstance(sent, (int, float)) else 0)
+
+        sent_4h = 0
+        if effective_market_open and universe:
+            syms = [item["symbol"] for item in universe if item.get("symbol")]
+            sent_4h = _run_4h_bottom_scan(syms, cfg, _send_telegram_text)
+
+        _LAST_SCAN_SUMMARY = (
+            f"Done. Symbols: {len(universe)}, 5m Alerts: {sent_count}, "
+            f"4H Bottoms: {sent_4h}, market_active={market_active}"
+        )
+        print(f"[app.scan] {_LAST_SCAN_SUMMARY}")
+    except Exception as exc:
+        _LAST_SCAN_SUMMARY = f"Error: {exc}"
+        _LAST_DEBUG["last_error"] = str(exc)
+        print(f"[app.scan] {_LAST_SCAN_SUMMARY}")
+    finally:
+        _LAST_DEBUG["last_scan_summary"] = _LAST_SCAN_SUMMARY
+        with _SCAN_LOCK:
+            _SCAN_RUNNING = False
+            _LAST_DEBUG["scan_running"] = False
+
+
+def trigger_async_scan(cfg: Optional[ScannerConfig] = None, force_alerts: bool = False) -> Tuple[bool, str]:
+    global _SCAN_RUNNING
+    cfg = cfg or ScannerConfig()
+    with _SCAN_LOCK:
+        if _SCAN_RUNNING:
+            return False, "Scan is already running in background. Check /debug in a moment."
+        _SCAN_RUNNING = True
+        _LAST_DEBUG["scan_running"] = True
+
+    t = threading.Thread(target=_execute_scan_job, args=(cfg, force_alerts), daemon=True)
+    t.start()
+    return True, "Scan started in background. Check /debug in ~15-30s."
+
+
+def _send_test_telegram() -> bool:
+    return _send_telegram_text("✅ Test alert from Auto Penny Inflow Bot (free Alpaca feed mode)")
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send_text(self, status: int, text: str) -> None:
+        body = text.encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        cfg = ScannerConfig()
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/health"):
+            self._send_text(200, "OK - Auto Penny Inflow Bot (Free Feed Mode)")
+        elif path == "/scan":
+            started, msg = trigger_async_scan(cfg, force_alerts=False)
+            self._send_text(202 if started else 200, msg)
+        elif path == "/debug":
+            key, secret = _get_alpaca_creds()
+            _LAST_DEBUG["has_key"] = bool(key)
+            _LAST_DEBUG["has_secret"] = bool(secret)
+            _LAST_DEBUG["market_active"] = _is_us_session_active(include_premarket=INCLUDE_PREMARKET)
+            _LAST_DEBUG["bottom_4h_enabled"] = _HAS_BOTTOM_4H
+            _LAST_DEBUG["scan_running"] = _SCAN_RUNNING
+            _LAST_DEBUG["last_scan_summary"] = _LAST_SCAN_SUMMARY
+            _data_feed()
+            self._send_text(200, json.dumps(_LAST_DEBUG, ensure_ascii=False, indent=2))
+        elif path == "/test-telegram":
+            ok = _send_test_telegram()
+            self._send_text(200 if ok else 500, f"Telegram test ok={ok}")
+        else:
+            self._send_text(404, "Not Found")
+
+    def log_message(self, format, *args):
+        print(f"[http] {self.address_string()} - {format % args}")
+
+
+def _background_loop(cfg: ScannerConfig) -> None:
+    while True:
+        try:
+            _execute_scan_job(cfg, force_alerts=False)
+        except Exception as exc:
+            print(f"[app.loop] error: {exc}")
+        time.sleep(SCAN_INTERVAL_SEC)
+
+
+def main():
+    cfg = ScannerConfig()
+    t = threading.Thread(target=_background_loop, args=(cfg,), daemon=True)
+    t.start()
+    time.sleep(1)
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print(f"[app] HTTP server listening on 0.0.0.0:{PORT} (async scan + 4H bottoms + free Alpaca mode)")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
