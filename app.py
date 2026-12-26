@@ -56,6 +56,12 @@ try:
 except Exception:
     _HAS_PENNY_FLOW = False
 
+try:
+    from hidden_accumulation import format_accumulation_alert, scan_hidden_accumulation
+    _HAS_HIDDEN_ACC = True
+except Exception:
+    _HAS_HIDDEN_ACC = False
+
 PORT = int(os.getenv("PORT", "10000"))
 SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "180"))
 SCAN_4H_INTERVAL_SEC = int(os.getenv("SCAN_4H_INTERVAL_SEC", "1800"))
@@ -74,6 +80,7 @@ _LAST_SCAN_SUMMARY = "No manual/background scan completed yet"
 _LAST_4H_RUN_TS = 0.0
 _SEEN_4H_ALERTS: Dict[str, float] = {}
 _SEEN_FLOW_ALERTS: Dict[str, float] = {}
+_SEEN_ACC_ALERTS: Dict[str, float] = {}
 
 _LAST_DEBUG: Dict[str, object] = {
     "has_key": False,
@@ -88,6 +95,7 @@ _LAST_DEBUG: Dict[str, object] = {
     "session_mode": "CLOSED",
     "bottom_4h_enabled": _HAS_BOTTOM_4H,
     "penny_flow_enabled": _HAS_PENNY_FLOW,
+    "hidden_acc_enabled": _HAS_HIDDEN_ACC,
     "scan_running": False,
     "last_scan_summary": _LAST_SCAN_SUMMARY,
     "last_error": "",
@@ -496,6 +504,33 @@ def _run_penny_flow_scan(
     return sent_count
 
 
+def _run_hidden_acc_scan(
+    universe: List[Dict],
+    cfg: ScannerConfig,
+    send_telegram_fn: Callable[[str], bool],
+) -> int:
+    if not _HAS_HIDDEN_ACC or not universe:
+        return 0
+    signals = scan_hidden_accumulation(
+        universe=universe,
+        min_price=cfg.min_price,
+        max_price=cfg.max_price,
+        limit=6,
+    )
+    sent_count = 0
+    now = time.time()
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    for sig in signals:
+        key = f"{today}:ACC:{sig.symbol}"
+        if key in _SEEN_ACC_ALERTS:
+            continue
+        _SEEN_ACC_ALERTS[key] = now
+        if send_telegram_fn(format_accumulation_alert(sig)):
+            sent_count += 1
+    return sent_count
+
+
 def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
     global _SCAN_RUNNING, _LAST_SCAN_SUMMARY
     try:
@@ -511,14 +546,16 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
 
         sent_flow = 0
         sent_4h = 0
+        sent_acc = 0
         if effective_market_open and universe:
             sent_flow = _run_penny_flow_scan(universe, cfg, effective_session, _send_telegram_text)
+            sent_acc = _run_hidden_acc_scan(universe, cfg, _send_telegram_text)
             syms = [item["symbol"] for item in universe if item.get("symbol")]
             sent_4h = _run_4h_bottom_scan(syms, cfg, _send_telegram_text)
 
         _LAST_SCAN_SUMMARY = (
             f"Done. Symbols: {len(universe)}, 5m Alerts: {sent_count}, "
-            f"Flow: {sent_flow}, 4H Bottoms: {sent_4h}, session={session_mode}"
+            f"Flow: {sent_flow}, Acc: {sent_acc}, 4H Bottoms: {sent_4h}, session={session_mode}"
         )
         print(f"[app.scan] {_LAST_SCAN_SUMMARY}")
     except Exception as exc:
@@ -579,6 +616,7 @@ class Handler(BaseHTTPRequestHandler):
             _LAST_DEBUG["session_mode"] = mode
             _LAST_DEBUG["bottom_4h_enabled"] = _HAS_BOTTOM_4H
             _LAST_DEBUG["penny_flow_enabled"] = _HAS_PENNY_FLOW
+            _LAST_DEBUG["hidden_acc_enabled"] = _HAS_HIDDEN_ACC
             _LAST_DEBUG["scan_running"] = _SCAN_RUNNING
             _LAST_DEBUG["last_scan_summary"] = _LAST_SCAN_SUMMARY
             _data_feed()
@@ -608,7 +646,7 @@ def main():
     t.start()
     time.sleep(1)
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"[app] HTTP server listening on 0.0.0.0:{PORT} (async scan + flow + 4H bottoms)")
+    print(f"[app] HTTP server listening on 0.0.0.0:{PORT} (async scan + flow + acc + 4H bottoms)")
     server.serve_forever()
 
 
