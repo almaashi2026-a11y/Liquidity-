@@ -39,7 +39,7 @@ def _http_get_json(url: str, headers: Dict[str, str], timeout: int = 20) -> Opti
         return None
 
 
-def _fetch_active_us_equities(cfg: ScannerConfig) -> List[str]:
+def _fetch_active_us_equities() -> List[str]:
     headers = _alpaca_headers()
     if not headers["APCA-API-KEY-ID"] or not headers["APCA-API-SECRET-KEY"]:
         return []
@@ -88,7 +88,11 @@ def _fetch_snapshots_filtered(symbols: List[str], cfg: ScannerConfig) -> List[Tu
             "symbols": ",".join(batch),
             "feed": feed,
         })
-        payload = _http_get_json(f"https://data.alpaca.markets/v2/stocks/snapshots?{query}", headers, timeout=20)
+        payload = _http_get_json(
+            f"https://data.alpaca.markets/v2/stocks/snapshots?{query}",
+            headers,
+            timeout=20,
+        )
         if not isinstance(payload, dict):
             continue
 
@@ -123,7 +127,11 @@ def _fetch_alpaca_bars_5m(symbols: List[str], limit: int = BARS_LIMIT) -> Dict[s
             "limit": str(limit),
             "feed": feed,
         })
-        payload = _http_get_json(f"https://data.alpaca.markets/v2/stocks/bars?{params}", headers, timeout=25)
+        payload = _http_get_json(
+            f"https://data.alpaca.markets/v2/stocks/bars?{params}",
+            headers,
+            timeout=25,
+        )
         if not isinstance(payload, dict):
             continue
 
@@ -151,7 +159,7 @@ def _fetch_alpaca_bars_5m(symbols: List[str], limit: int = BARS_LIMIT) -> Dict[s
 
 def fetch_universe(cfg: Optional[ScannerConfig] = None) -> List[Dict]:
     cfg = cfg or ScannerConfig()
-    active_symbols = _fetch_active_us_equities(cfg)
+    active_symbols = _fetch_active_us_equities()
     if not active_symbols:
         print("[app.universe] missing Alpaca keys or empty assets list")
         return []
@@ -170,8 +178,8 @@ def fetch_universe(cfg: Optional[ScannerConfig] = None) -> List[Dict]:
             universe.append({"symbol": sym, "bars": bars})
 
     print(
-        f"[app.universe] auto scan loaded {len(universe)}/{len(selected_symbols)} "
-        f"penny symbols (from {len(active_symbols)} active)"
+        f"[app.universe] auto penny scan loaded {len(universe)}/{len(selected_symbols)} "
+        f"symbols (from {len(active_symbols)} active)"
     )
     return universe
 
@@ -237,4 +245,11 @@ def main():
         daemon=True,
     )
     t.start()
-    time.
+    time.sleep(1)
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print(f"[app] HTTP server listening on 0.0.0.0:{PORT} (auto penny mode)")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
