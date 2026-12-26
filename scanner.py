@@ -613,3 +613,114 @@ def load_alerts_state(path: str) -> Tuple[Dict[str, Tuple[str, float]], Dict[str
         return alerts, state
     except Exception:
         return {}, {}
+
+
+def _extract_symbol_data(item):
+    """يدعم تمرير كائن أو dict من app.py بمرونة."""
+    if isinstance(item, dict):
+        symbol = item.get("symbol") or item.get("ticker", "")
+        bars = item.get("bars") or item.get("bars_5m") or []
+        float_shares = item.get("float_shares")
+        premarket_high = float(item.get("premarket_high") or 0.0)
+        conversion_level = item.get("conversion_level")
+        return symbol, bars, float_shares, premarket_high, conversion_level
+
+    symbol = getattr(item, "symbol", "") or getattr(item, "ticker", "")
+    bars = getattr(item, "bars", None) or getattr(item, "bars_5m", None) or []
+    float_shares = getattr(item, "float_shares", None)
+    premarket_high = float(getattr(item, "premarket_high", 0.0) or 0.0)
+    conversion_level = getattr(item, "conversion_level", None)
+    return symbol, bars, float_shares, premarket_high, conversion_level
+
+
+def scan_once(
+    universe=None,
+    cfg: Optional[ScannerConfig] = None,
+    bot_token: Optional[str] = None,
+    chat_id: Optional[str] = None,
+    state_path: str = "/tmp/scanner_state.json",
+    last_alerts: Optional[Dict[str, Tuple[str, float]]] = None,
+    meta_state: Optional[Dict[str, float]] = None,
+) -> List[Dict]:
+    cfg = cfg or ScannerConfig()
+    bot_token = bot_token or os.getenv("TELEGRAM_BOT_TOKEN", "")
+    chat_id = chat_id or os.getenv("TELEGRAM_CHAT_ID", "")
+
+    if last_alerts is None or meta_state is None:
+        loaded_alerts, loaded_state = load_alerts_state(state_path)
+        if last_alerts is None:
+            last_alerts = loaded_alerts
+        if meta_state is None:
+            meta_state = loaded_state
+
+    alerts_sent: List[Dict] = []
+    watchlist_raw: List[Dict] = []
+
+    for entry in (universe or []):
+        symbol, bars, float_shares, pm_high, conv_lvl = _extract_symbol_data(entry)
+        if not symbol or not bars:
+            continue
+
+        alert = evaluate_momentum_candidate(
+            symbol=symbol,
+            bars_5m=bars,
+            float_shares=float_shares,
+            premarket_high=pm_high,
+            cfg=cfg,
+            last_alerts=last_alerts,
+            conversion_level=conv_lvl,
+        )
+        if alert:
+            if bot_token and chat_id:
+                send_telegram_alert(bot_token, chat_id, alert, last_alerts)
+            alerts_sent.append(alert)
+
+        w_item = evaluate_watchlist_item(
+            symbol=symbol,
+            bars_5m=bars,
+            float_shares=float_shares,
+            premarket_high=pm_high,
+            cfg=cfg,
+            conversion_level=conv_lvl,
+        )
+        if w_item:
+            watchlist_raw.append(w_item)
+
+    if bot_token and chat_id and watchlist_raw:
+        digest = build_watchlist_digest(watchlist_raw, cfg)
+        send_watchlist_digest(bot_token, chat_id, digest, cfg, meta_state)
+
+    try:
+        save_alerts_state(state_path, last_alerts, meta_state)
+    except Exception:
+        pass
+
+    return alerts_sent
+
+
+def run_loop(
+    fetch_universe_fn=None,
+    interval_sec: int = 60,
+    cfg: Optional[ScannerConfig] = None,
+    bot_token: Optional[str] = None,
+    chat_id: Optional[str] = None,
+    state_path: str = "/tmp/scanner_state.json",
+) -> None:
+    cfg = cfg or ScannerConfig()
+    last_alerts, meta_state = load_alerts_state(state_path)
+
+    while True:
+        try:
+            universe = fetch_universe_fn() if callable(fetch_universe_fn) else []
+            scan_once(
+                universe=universe,
+                cfg=cfg,
+                bot_token=bot_token,
+                chat_id=chat_id,
+                state_path=state_path,
+                last_alerts=last_alerts,
+                meta_state=meta_state,
+            )
+        except Exception as exc:
+            print(f"[scanner.run_loop] error: {exc}")
+        time.sleep(max(interval_sec, 5))
