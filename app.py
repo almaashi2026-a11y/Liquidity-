@@ -17,11 +17,35 @@ BARS_LIMIT = int(os.getenv("BARS_LIMIT", "40"))
 
 _ASSET_CACHE: Dict[str, object] = {"symbols": [], "ts": 0.0}
 _ASSET_CACHE_TTL_SEC = int(os.getenv("ASSET_CACHE_TTL_SEC", "3600"))
+_LAST_DEBUG: Dict[str, object] = {
+    "has_key": False,
+    "has_secret": False,
+    "assets_count": 0,
+    "candidates_count": 0,
+    "bars_symbols_count": 0,
+    "last_error": "",
+    "last_scan_ts": 0.0,
+}
+
+
+def _get_alpaca_creds() -> Tuple[str, str]:
+    key = (
+        os.getenv("APCA_API_KEY_ID")
+        or os.getenv("ALPACA_API_KEY")
+        or os.getenv("ALPACA_KEY_ID")
+        or ""
+    ).strip()
+    secret = (
+        os.getenv("APCA_API_SECRET_KEY")
+        or os.getenv("ALPACA_SECRET_KEY")
+        or os.getenv("ALPACA_API_SECRET")
+        or ""
+    ).strip()
+    return key, secret
 
 
 def _alpaca_headers() -> Dict[str, str]:
-    api_key = os.getenv("APCA_API_KEY_ID", "").strip()
-    api_secret = os.getenv("APCA_API_SECRET_KEY", "").strip()
+    api_key, api_secret = _get_alpaca_creds()
     return {
         "APCA-API-KEY-ID": api_key,
         "APCA-API-SECRET-KEY": api_secret,
@@ -35,19 +59,23 @@ def _http_get_json(url: str, headers: Dict[str, str], timeout: int = 20) -> Opti
             raw = resp.read().decode("utf-8", errors="ignore")
             return json.loads(raw) if raw else {}
     except Exception as exc:
-        print(f"[app.http] GET error ({url.split('?')[0]}): {exc}")
+        msg = f"GET error ({url.split('?')[0]}): {exc}"
+        _LAST_DEBUG["last_error"] = msg
+        print(f"[app.http] {msg}")
         return None
 
 
 def _fetch_active_us_equities() -> List[str]:
     headers = _alpaca_headers()
     if not headers["APCA-API-KEY-ID"] or not headers["APCA-API-SECRET-KEY"]:
+        _LAST_DEBUG["last_error"] = "Missing Alpaca API key/secret in environment"
         return []
 
     now = time.time()
     cached_symbols: List[str] = _ASSET_CACHE["symbols"]  # type: ignore[assignment]
     cached_ts: float = _ASSET_CACHE["ts"]  # type: ignore[assignment]
     if cached_symbols and (now - cached_ts) < _ASSET_CACHE_TTL_SEC:
+        _LAST_DEBUG["assets_count"] = len(cached_symbols)
         return cached_symbols
 
     trading_base = os.getenv("APCA_TRADING_BASE_URL", "https://paper-api.alpaca.markets").rstrip("/")
@@ -57,6 +85,7 @@ def _fetch_active_us_equities() -> List[str]:
     })
     data = _http_get_json(f"{trading_base}/v2/assets?{query}", headers, timeout=30)
     if not isinstance(data, list):
+        _LAST_DEBUG["assets_count"] = len(cached_symbols)
         return cached_symbols
 
     symbols: List[str] = []
@@ -70,6 +99,7 @@ def _fetch_active_us_equities() -> List[str]:
 
     _ASSET_CACHE["symbols"] = symbols
     _ASSET_CACHE["ts"] = now
+    _LAST_DEBUG["assets_count"] = len(symbols)
     print(f"[app.assets] loaded {len(symbols)} tradable US equities")
     return symbols
 
@@ -104,11 +134,13 @@ def _fetch_snapshots_filtered(symbols: List[str], cfg: ScannerConfig) -> List[Tu
             price = float(trade.get("p") or daily_bar.get("c") or 0.0)
             vol = float(daily_bar.get("v") or 0.0)
             dollar_vol = price * vol
-            if cfg.min_price <= price <= cfg.max_price and dollar_vol >= (cfg.min_dollar_volume * 0.25):
+            if cfg.min_price <= price <= cfg.max_price:
                 candidates.append((sym.upper(), dollar_vol))
 
     candidates.sort(key=lambda x: x[1], reverse=True)
-    return candidates[:MAX_UNIVERSE_SYMBOLS]
+    selected = candidates[:MAX_UNIVERSE_SYMBOLS]
+    _LAST_DEBUG["candidates_count"] = len(selected)
+    return selected
 
 
 def _fetch_alpaca_bars_5m(symbols: List[str], limit: int = BARS_LIMIT) -> Dict[str, List[Bar5m]]:
@@ -159,15 +191,22 @@ def _fetch_alpaca_bars_5m(symbols: List[str], limit: int = BARS_LIMIT) -> Dict[s
 
 def fetch_universe(cfg: Optional[ScannerConfig] = None) -> List[Dict]:
     cfg = cfg or ScannerConfig()
+    key, secret = _get_alpaca_creds()
+    _LAST_DEBUG["has_key"] = bool(key)
+    _LAST_DEBUG["has_secret"] = bool(secret)
+    _LAST_DEBUG["last_scan_ts"] = time.time()
+
     active_symbols = _fetch_active_us_equities()
     if not active_symbols:
         print("[app.universe] missing Alpaca keys or empty assets list")
+        _LAST_DEBUG["bars_symbols_count"] = 0
         return []
 
     ranked_candidates = _fetch_snapshots_filtered(active_symbols, cfg)
     selected_symbols = [sym for sym, _ in ranked_candidates]
     if not selected_symbols:
         print("[app.universe] 0 penny candidates matched snapshot filters")
+        _LAST_DEBUG["bars_symbols_count"] = 0
         return []
 
     bars_map = _fetch_alpaca_bars_5m(selected_symbols, limit=BARS_LIMIT)
@@ -177,6 +216,7 @@ def fetch_universe(cfg: Optional[ScannerConfig] = None) -> List[Dict]:
         if bars:
             universe.append({"symbol": sym, "bars": bars})
 
+    _LAST_DEBUG["bars_symbols_count"] = len(universe)
     print(
         f"[app.universe] auto penny scan loaded {len(universe)}/{len(selected_symbols)} "
         f"symbols (from {len(active_symbols)} active)"
@@ -222,6 +262,11 @@ class Handler(BaseHTTPRequestHandler):
             universe = fetch_universe(cfg)
             sent = scan_once(universe=universe, cfg=cfg, market_open=False)
             self._send_text(200, f"Auto scan done. Symbols: {len(universe)}, Alerts sent: {len(sent)}")
+        elif self.path == "/debug":
+            key, secret = _get_alpaca_creds()
+            _LAST_DEBUG["has_key"] = bool(key)
+            _LAST_DEBUG["has_secret"] = bool(secret)
+            self._send_text(200, json.dumps(_LAST_DEBUG, ensure_ascii=False, indent=2))
         elif self.path == "/test-telegram":
             ok = _send_test_telegram()
             self._send_text(200 if ok else 500, f"Telegram test ok={ok}")
