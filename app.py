@@ -19,6 +19,10 @@ BARS_LIMIT = int(os.getenv("BARS_LIMIT", "40"))
 
 _ASSET_CACHE: Dict[str, object] = {"symbols": [], "ts": 0.0}
 _ASSET_CACHE_TTL_SEC = int(os.getenv("ASSET_CACHE_TTL_SEC", "3600"))
+_SCAN_LOCK = threading.Lock()
+_SCAN_RUNNING = False
+_LAST_SCAN_SUMMARY = "No manual/background scan completed yet"
+
 _LAST_DEBUG: Dict[str, object] = {
     "has_key": False,
     "has_secret": False,
@@ -28,6 +32,8 @@ _LAST_DEBUG: Dict[str, object] = {
     "bars_5m_keys": 0,
     "bars_1d_keys": 0,
     "bars_symbols_count": 0,
+    "scan_running": False,
+    "last_scan_summary": _LAST_SCAN_SUMMARY,
     "last_error": "",
     "last_scan_ts": 0.0,
 }
@@ -275,6 +281,38 @@ def fetch_universe(cfg: Optional[ScannerConfig] = None) -> List[Dict]:
     return universe
 
 
+def _execute_scan_job(cfg: ScannerConfig) -> None:
+    global _SCAN_RUNNING, _LAST_SCAN_SUMMARY
+    try:
+        universe = fetch_universe(cfg)
+        sent = scan_once(universe=universe, cfg=cfg, market_open=False)
+        _LAST_SCAN_SUMMARY = f"Done. Symbols: {len(universe)}, Alerts sent: {len(sent)}"
+        print(f"[app.scan] {_LAST_SCAN_SUMMARY}")
+    except Exception as exc:
+        _LAST_SCAN_SUMMARY = f"Error: {exc}"
+        _LAST_DEBUG["last_error"] = str(exc)
+        print(f"[app.scan] {_LAST_SCAN_SUMMARY}")
+    finally:
+        _LAST_DEBUG["last_scan_summary"] = _LAST_SCAN_SUMMARY
+        with _SCAN_LOCK:
+            _SCAN_RUNNING = False
+            _LAST_DEBUG["scan_running"] = False
+
+
+def trigger_async_scan(cfg: Optional[ScannerConfig] = None) -> Tuple[bool, str]:
+    global _SCAN_RUNNING
+    cfg = cfg or ScannerConfig()
+    with _SCAN_LOCK:
+        if _SCAN_RUNNING:
+            return False, "Scan is already running in background. Check /debug in a moment."
+        _SCAN_RUNNING = True
+        _LAST_DEBUG["scan_running"] = True
+
+    t = threading.Thread(target=_execute_scan_job, args=(cfg,), daemon=True)
+    t.start()
+    return True, "Scan started in background. Check /debug in ~15-30s."
+
+
 def _send_test_telegram() -> bool:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -310,13 +348,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/", "/health"):
             self._send_text(200, "OK - Auto Penny Inflow Bot (Free Feed Mode)")
         elif self.path == "/scan":
-            universe = fetch_universe(cfg)
-            sent = scan_once(universe=universe, cfg=cfg, market_open=False)
-            self._send_text(200, f"Auto scan done. Symbols: {len(universe)}, Alerts sent: {len(sent)}")
+            started, msg = trigger_async_scan(cfg)
+            self._send_text(202 if started else 200, msg)
         elif self.path == "/debug":
             key, secret = _get_alpaca_creds()
             _LAST_DEBUG["has_key"] = bool(key)
             _LAST_DEBUG["has_secret"] = bool(secret)
+            _LAST_DEBUG["scan_running"] = _SCAN_RUNNING
+            _LAST_DEBUG["last_scan_summary"] = _LAST_SCAN_SUMMARY
             _data_feed()
             self._send_text(200, json.dumps(_LAST_DEBUG, ensure_ascii=False, indent=2))
         elif self.path == "/test-telegram":
@@ -344,7 +383,7 @@ def main():
     t.start()
     time.sleep(1)
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"[app] HTTP server listening on 0.0.0.0:{PORT} (free Alpaca mode)")
+    print(f"[app] HTTP server listening on 0.0.0.0:{PORT} (async scan + free Alpaca mode)")
     server.serve_forever()
 
 
