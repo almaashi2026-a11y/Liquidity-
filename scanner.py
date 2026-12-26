@@ -52,6 +52,10 @@ class ScannerConfig:
     min_watchlist_rvol: float = 1.0
     watchlist_near_vwap_pct: float = 0.03      # ضمن 3% من VWAP أو فوقه
 
+    # السماح بالرصد وإرسال التنبيهات في أي وقت (حتى لو السوق مغلق)
+    allow_closed_market: bool = True
+    closed_market_label: str = "🕒 سوق مغلق / آخر بيانات"
+
 
 @dataclass
 class Bar5m:
@@ -508,6 +512,8 @@ def send_telegram_alert(
     chat_id: str,
     payload: Dict,
     last_alerts: Optional[Dict[str, Tuple[str, float]]] = None,
+    market_open: bool = True,
+    cfg: Optional[ScannerConfig] = None,
 ) -> bool:
     sig = payload["signal"]
     if sig == "ENTRY_BUY":
@@ -518,6 +524,10 @@ def send_telegram_alert(
         tag = "🧲 PRE_BREAKOUT (امتصاص + كنس)"
     else:
         tag = "👀 WATCH"
+
+    if not market_open:
+        label = cfg.closed_market_label if cfg else "🕒 سوق مغلق / آخر بيانات"
+        tag = f"{tag} | {label}"
 
     float_txt = f"{payload['float_m']}M" if payload["float_m"] is not None else "N/A"
     extra_lines = ""
@@ -565,6 +575,7 @@ def send_watchlist_digest(
     items: List[Dict],
     cfg: ScannerConfig,
     state: Dict[str, float],
+    market_open: bool = True,
 ) -> bool:
     if not cfg.send_watchlist_digest or not items:
         return False
@@ -574,7 +585,8 @@ def send_watchlist_digest(
     if now - last_sent < cfg.watchlist_digest_cooldown_sec:
         return False
 
-    lines = [f"📋 <b>WATCHLIST (تحت المراقبة - {len(items)})</b>"]
+    header_suffix = "" if market_open else f" | {cfg.closed_market_label}"
+    lines = [f"📋 <b>WATCHLIST (تحت المراقبة - {len(items)}){header_suffix}</b>"]
     for it in items:
         tags_txt = ",".join(it.get("tags") or [])
         flt_txt = f"{it['float_m']}M" if it.get("float_m") is not None else "N/A"
@@ -641,8 +653,12 @@ def scan_once(
     state_path: str = "/tmp/scanner_state.json",
     last_alerts: Optional[Dict[str, Tuple[str, float]]] = None,
     meta_state: Optional[Dict[str, float]] = None,
+    market_open: bool = True,
 ) -> List[Dict]:
     cfg = cfg or ScannerConfig()
+    if not market_open and not cfg.allow_closed_market:
+        return []
+
     bot_token = bot_token or os.getenv("TELEGRAM_BOT_TOKEN", "")
     chat_id = chat_id or os.getenv("TELEGRAM_CHAT_ID", "")
 
@@ -672,7 +688,14 @@ def scan_once(
         )
         if alert:
             if bot_token and chat_id:
-                send_telegram_alert(bot_token, chat_id, alert, last_alerts)
+                send_telegram_alert(
+                    bot_token,
+                    chat_id,
+                    alert,
+                    last_alerts,
+                    market_open=market_open,
+                    cfg=cfg,
+                )
             alerts_sent.append(alert)
 
         w_item = evaluate_watchlist_item(
@@ -688,7 +711,7 @@ def scan_once(
 
     if bot_token and chat_id and watchlist_raw:
         digest = build_watchlist_digest(watchlist_raw, cfg)
-        send_watchlist_digest(bot_token, chat_id, digest, cfg, meta_state)
+        send_watchlist_digest(bot_token, chat_id, digest, cfg, meta_state, market_open=market_open)
 
     try:
         save_alerts_state(state_path, last_alerts, meta_state)
@@ -705,6 +728,7 @@ def run_loop(
     bot_token: Optional[str] = None,
     chat_id: Optional[str] = None,
     state_path: str = "/tmp/scanner_state.json",
+    market_open: bool = True,
 ) -> None:
     cfg = cfg or ScannerConfig()
     last_alerts, meta_state = load_alerts_state(state_path)
@@ -720,6 +744,7 @@ def run_loop(
                 state_path=state_path,
                 last_alerts=last_alerts,
                 meta_state=meta_state,
+                market_open=market_open,
             )
         except Exception as exc:
             print(f"[scanner.run_loop] error: {exc}")
