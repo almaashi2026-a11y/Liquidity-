@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import threading
@@ -11,9 +12,9 @@ from scanner import Bar5m, ScannerConfig, run_loop, scan_once
 
 PORT = int(os.getenv("PORT", "10000"))
 SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "60"))
-MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "600"))
-SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "200"))
-BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "50"))
+MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "300"))
+SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "100"))
+BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "25"))
 BARS_LIMIT = int(os.getenv("BARS_LIMIT", "40"))
 
 _ASSET_CACHE: Dict[str, object] = {"symbols": [], "ts": 0.0}
@@ -21,8 +22,11 @@ _ASSET_CACHE_TTL_SEC = int(os.getenv("ASSET_CACHE_TTL_SEC", "3600"))
 _LAST_DEBUG: Dict[str, object] = {
     "has_key": False,
     "has_secret": False,
+    "feed_used": "iex",
     "assets_count": 0,
     "candidates_count": 0,
+    "bars_5m_keys": 0,
+    "bars_1d_keys": 0,
     "bars_symbols_count": 0,
     "last_error": "",
     "last_scan_ts": 0.0,
@@ -45,6 +49,14 @@ def _get_alpaca_creds() -> Tuple[str, str]:
     return key, secret
 
 
+def _data_feed() -> str:
+    feed = (os.getenv("ALPACA_DATA_FEED") or "iex").strip().lower()
+    if feed not in ("iex", "sip", "otc"):
+        feed = "iex"
+    _LAST_DEBUG["feed_used"] = feed
+    return feed
+
+
 def _alpaca_headers() -> Dict[str, str]:
     api_key, api_secret = _get_alpaca_creds()
     return {
@@ -64,6 +76,11 @@ def _http_get_json(url: str, headers: Dict[str, str], timeout: int = 20) -> Opti
         _LAST_DEBUG["last_error"] = msg
         print(f"[app.http] {msg}")
         return None
+
+
+def _iso_days_ago(days: int) -> str:
+    dt = datetime.now(timezone.utc) - timedelta(days=days)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _fetch_active_us_equities() -> List[str]:
@@ -110,7 +127,7 @@ def _fetch_snapshots_filtered(symbols: List[str], cfg: ScannerConfig) -> List[Tu
     if not symbols:
         return []
 
-    feed = os.getenv("ALPACA_DATA_FEED", "iex").strip() or "iex"
+    feed = _data_feed()
     candidates: List[Tuple[str, float]] = []
 
     for i in range(0, len(symbols), SNAPSHOT_BATCH_SIZE):
@@ -144,19 +161,25 @@ def _fetch_snapshots_filtered(symbols: List[str], cfg: ScannerConfig) -> List[Tu
     return selected
 
 
-def _fetch_alpaca_bars_5m(symbols: List[str], limit: int = BARS_LIMIT) -> Dict[str, List[Bar5m]]:
+def _fetch_bars_timeframe(
+    symbols: List[str],
+    timeframe: str,
+    limit: int,
+    start_iso: str,
+) -> Dict[str, List[Bar5m]]:
     headers = _alpaca_headers()
     if not symbols:
         return {}
 
-    feed = os.getenv("ALPACA_DATA_FEED", "iex").strip() or "iex"
+    feed = _data_feed()
     out: Dict[str, List[Bar5m]] = {}
 
     for i in range(0, len(symbols), BARS_BATCH_SIZE):
         batch = symbols[i : i + BARS_BATCH_SIZE]
         params = urllib.parse.urlencode({
             "symbols": ",".join(batch),
-            "timeframe": "5Min",
+            "timeframe": timeframe,
+            "start": start_iso,
             "limit": str(limit),
             "adjustment": "raw",
             "feed": feed,
@@ -188,46 +211,32 @@ def _fetch_alpaca_bars_5m(symbols: List[str], limit: int = BARS_LIMIT) -> Dict[s
             if parsed:
                 out[sym.upper()] = parsed
 
-    if not out:
-        print("[app.bars] 5Min empty; trying 1Day fallback for closed market")
-        for i in range(0, len(symbols), BARS_BATCH_SIZE):
-            batch = symbols[i : i + BARS_BATCH_SIZE]
-            params = urllib.parse.urlencode({
-                "symbols": ",".join(batch),
-                "timeframe": "1Day",
-                "limit": str(max(limit, 25)),
-                "adjustment": "raw",
-                "feed": feed,
-            })
-            payload = _http_get_json(
-                f"https://data.alpaca.markets/v2/stocks/bars?{params}",
-                headers,
-                timeout=25,
-            )
-            if not isinstance(payload, dict):
-                continue
-
-            bars_map = payload.get("bars") or {}
-            for sym, rows in bars_map.items():
-                parsed: List[Bar5m] = []
-                for r in rows or []:
-                    ts = str(r.get("t", ""))
-                    session_date = ts[:10] if len(ts) >= 10 else None
-                    parsed.append(
-                        Bar5m(
-                            open=float(r.get("o", 0.0)),
-                            high=float(r.get("h", 0.0)),
-                            low=float(r.get("l", 0.0)),
-                            close=float(r.get("c", 0.0)),
-                            volume=float(r.get("v", 0.0)),
-                            session_date=session_date,
-                        )
-                    )
-                if parsed:
-                    out[sym.upper()] = parsed
-
-    print(f"[app.bars] loaded bars for {len(out)} symbols")
     return out
+
+
+def _fetch_alpaca_bars_5m(symbols: List[str], limit: int = BARS_LIMIT) -> Dict[str, List[Bar5m]]:
+    bars_5m = _fetch_bars_timeframe(
+        symbols=symbols,
+        timeframe="5Min",
+        limit=limit,
+        start_iso=_iso_days_ago(10),
+    )
+    _LAST_DEBUG["bars_5m_keys"] = len(bars_5m)
+    if bars_5m:
+        _LAST_DEBUG["bars_1d_keys"] = 0
+        print(f"[app.bars] loaded 5Min bars for {len(bars_5m)} symbols")
+        return bars_5m
+
+    print("[app.bars] 5Min empty on free feed; trying 1Day fallback")
+    bars_1d = _fetch_bars_timeframe(
+        symbols=symbols,
+        timeframe="1Day",
+        limit=max(limit, 30),
+        start_iso=_iso_days_ago(45),
+    )
+    _LAST_DEBUG["bars_1d_keys"] = len(bars_1d)
+    print(f"[app.bars] loaded 1Day bars for {len(bars_1d)} symbols")
+    return bars_1d
 
 
 def fetch_universe(cfg: Optional[ScannerConfig] = None) -> List[Dict]:
@@ -236,6 +245,7 @@ def fetch_universe(cfg: Optional[ScannerConfig] = None) -> List[Dict]:
     _LAST_DEBUG["has_key"] = bool(key)
     _LAST_DEBUG["has_secret"] = bool(secret)
     _LAST_DEBUG["last_scan_ts"] = time.time()
+    _LAST_DEBUG["last_error"] = ""
 
     active_symbols = _fetch_active_us_equities()
     if not active_symbols:
@@ -275,7 +285,7 @@ def _send_test_telegram() -> bool:
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     data = urllib.parse.urlencode({
         "chat_id": chat_id,
-        "text": "✅ Test alert from Auto Penny Inflow Bot (auto market-wide mode)",
+        "text": "✅ Test alert from Auto Penny Inflow Bot (free Alpaca feed mode)",
     }).encode("utf-8")
     req = urllib.request.Request(url, data=data, method="POST")
     try:
@@ -298,7 +308,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         cfg = ScannerConfig()
         if self.path in ("/", "/health"):
-            self._send_text(200, "OK - Auto Penny Inflow Bot (Market-Wide)")
+            self._send_text(200, "OK - Auto Penny Inflow Bot (Free Feed Mode)")
         elif self.path == "/scan":
             universe = fetch_universe(cfg)
             sent = scan_once(universe=universe, cfg=cfg, market_open=False)
@@ -307,6 +317,7 @@ class Handler(BaseHTTPRequestHandler):
             key, secret = _get_alpaca_creds()
             _LAST_DEBUG["has_key"] = bool(key)
             _LAST_DEBUG["has_secret"] = bool(secret)
+            _data_feed()
             self._send_text(200, json.dumps(_LAST_DEBUG, ensure_ascii=False, indent=2))
         elif self.path == "/test-telegram":
             ok = _send_test_telegram()
@@ -333,7 +344,7 @@ def main():
     t.start()
     time.sleep(1)
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"[app] HTTP server listening on 0.0.0.0:{PORT} (auto penny mode)")
+    print(f"[app] HTTP server listening on 0.0.0.0:{PORT} (free Alpaca mode)")
     server.serve_forever()
 
 
