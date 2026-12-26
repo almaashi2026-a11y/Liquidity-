@@ -99,3 +99,227 @@ def _get_alpaca_creds() -> Tuple[str, str]:
 def _data_feed() -> str:
     feed = (os.getenv("ALPACA_DATA_FEED") or "iex").strip().lower()
     if feed not in ("iex", "sip", "otc"):
+        feed = "iex"
+    _LAST_DEBUG["feed_used"] = feed
+    return feed
+
+
+def _alpaca_headers() -> Dict[str, str]:
+    api_key, api_secret = _get_alpaca_creds()
+    return {
+        "APCA-API-KEY-ID": api_key,
+        "APCA-API-SECRET-KEY": api_secret,
+    }
+
+
+def _http_get_json(
+    url: str,
+    headers: Dict[str, str],
+    timeout: int = 20,
+    retries: int = 3,
+) -> Optional[dict]:
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    backoff = 1.5
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="ignore")
+                return json.loads(raw) if raw else {}
+        except Exception as exc:
+            msg = f"GET error ({url.split('?')[0]}): {exc}"
+            if "429" in str(exc) and attempt < retries:
+                print(f"[app.http] 429 hit, sleeping {backoff:.1f}s (attempt {attempt + 1})")
+                time.sleep(backoff)
+                backoff *= 2.0
+                continue
+            _LAST_DEBUG["last_error"] = msg
+            print(f"[app.http] {msg}")
+            return None
+    return None
+
+
+def _iso_days_ago(days: int) -> str:
+    dt = datetime.now(timezone.utc) - timedelta(days=days)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _fetch_active_us_equities() -> List[str]:
+    headers = _alpaca_headers()
+    if not headers["APCA-API-KEY-ID"] or not headers["APCA-API-SECRET-KEY"]:
+        _LAST_DEBUG["last_error"] = "Missing Alpaca API key/secret in environment"
+        return []
+
+    now = time.time()
+    cached_symbols: List[str] = _ASSET_CACHE["symbols"]  # type: ignore[assignment]
+    cached_ts: float = _ASSET_CACHE["ts"]  # type: ignore[assignment]
+    if cached_symbols and (now - cached_ts) < _ASSET_CACHE_TTL_SEC:
+        _LAST_DEBUG["assets_count"] = len(cached_symbols)
+        return cached_symbols
+
+    trading_base = os.getenv("APCA_TRADING_BASE_URL", "https://paper-api.alpaca.markets").rstrip("/")
+    query = urllib.parse.urlencode({
+        "status": "active",
+        "asset_class": "us_equity",
+    })
+    data = _http_get_json(f"{trading_base}/v2/assets?{query}", headers, timeout=30)
+    if not isinstance(data, list):
+        _LAST_DEBUG["assets_count"] = len(cached_symbols)
+        return cached_symbols
+
+    symbols: List[str] = []
+    for asset in data:
+        if not asset.get("tradable", False):
+            continue
+        sym = str(asset.get("symbol", "")).strip().upper()
+        if not sym or "." in sym or "/" in sym or "-" in sym:
+            continue
+        symbols.append(sym)
+
+    _ASSET_CACHE["symbols"] = symbols
+    _ASSET_CACHE["ts"] = now
+    _LAST_DEBUG["assets_count"] = len(symbols)
+    print(f"[app.assets] loaded {len(symbols)} tradable US equities")
+    return symbols
+
+
+def _fetch_snapshots_filtered(symbols: List[str], cfg: ScannerConfig) -> List[Tuple[str, float]]:
+    headers = _alpaca_headers()
+    if not symbols:
+        return []
+
+    feed = _data_feed()
+    candidates: List[Tuple[str, float]] = []
+
+    for i in range(0, len(symbols), SNAPSHOT_BATCH_SIZE):
+        batch = symbols[i : i + SNAPSHOT_BATCH_SIZE]
+        query = urllib.parse.urlencode({
+            "symbols": ",".join(batch),
+            "feed": feed,
+        })
+        payload = _http_get_json(
+            f"https://data.alpaca.markets/v2/stocks/snapshots?{query}",
+            headers,
+            timeout=20,
+        )
+        time.sleep(0.35)
+        if not isinstance(payload, dict):
+            continue
+
+        for sym, snap in payload.items():
+            if not isinstance(snap, dict):
+                continue
+            daily_bar = snap.get("dailyBar") or snap.get("prevDailyBar") or {}
+            trade = snap.get("latestTrade") or {}
+            price = float(trade.get("p") or daily_bar.get("c") or 0.0)
+            vol = float(daily_bar.get("v") or 0.0)
+            dollar_vol = price * vol
+            if cfg.min_price <= price <= cfg.max_price:
+                candidates.append((sym.upper(), dollar_vol))
+
+    candidates.sort(key=lambda x: x[1], reverse=True)
+    selected = candidates[:MAX_UNIVERSE_SYMBOLS]
+    _LAST_DEBUG["candidates_count"] = len(selected)
+    return selected
+
+
+def _fetch_bars_timeframe(
+    symbols: List[str],
+    timeframe: str,
+    limit: int,
+    start_iso: str,
+) -> Dict[str, List[Bar5m]]:
+    headers = _alpaca_headers()
+    if not symbols:
+        return {}
+
+    feed = _data_feed()
+    out: Dict[str, List[Bar5m]] = {}
+
+    for i in range(0, len(symbols), BARS_BATCH_SIZE):
+        batch = symbols[i : i + BARS_BATCH_SIZE]
+        params = urllib.parse.urlencode({
+            "symbols": ",".join(batch),
+            "timeframe": timeframe,
+            "start": start_iso,
+            "limit": str(limit),
+            "adjustment": "raw",
+            "feed": feed,
+        })
+        payload = _http_get_json(
+            f"https://data.alpaca.markets/v2/stocks/bars?{params}",
+            headers,
+            timeout=25,
+        )
+        time.sleep(0.5)
+        if not isinstance(payload, dict):
+            continue
+
+        bars_map = payload.get("bars") or {}
+        for sym, rows in bars_map.items():
+            parsed: List[Bar5m] = []
+            for r in rows or []:
+                ts = str(r.get("t", ""))
+                session_date = ts[:10] if len(ts) >= 10 else None
+                parsed.append(
+                    Bar5m(
+                        open=float(r.get("o", 0.0)),
+                        high=float(r.get("h", 0.0)),
+                        low=float(r.get("l", 0.0)),
+                        close=float(r.get("c", 0.0)),
+                        volume=float(r.get("v", 0.0)),
+                        session_date=session_date,
+                    )
+                )
+            if parsed:
+                out[sym.upper()] = parsed
+
+    return out
+
+
+def _fetch_alpaca_bars_5m(symbols: List[str], limit: int = BARS_LIMIT) -> Dict[str, List[Bar5m]]:
+    bars_5m = _fetch_bars_timeframe(
+        symbols=symbols,
+        timeframe="5Min",
+        limit=limit,
+        start_iso=_iso_days_ago(10),
+    )
+    _LAST_DEBUG["bars_5m_keys"] = len(bars_5m)
+    if bars_5m:
+        _LAST_DEBUG["bars_1d_keys"] = 0
+        print(f"[app.bars] loaded 5Min bars for {len(bars_5m)} symbols")
+        return bars_5m
+
+    print("[app.bars] 5Min empty on free feed; trying 1Day fallback")
+    bars_1d = _fetch_bars_timeframe(
+        symbols=symbols,
+        timeframe="1Day",
+        limit=max(limit, 30),
+        start_iso=_iso_days_ago(45),
+    )
+    _LAST_DEBUG["bars_1d_keys"] = len(bars_1d)
+    print(f"[app.bars] loaded 1Day bars for {len(bars_1d)} symbols")
+    return bars_1d
+
+
+def fetch_universe(cfg: Optional[ScannerConfig] = None) -> List[Dict]:
+    cfg = cfg or ScannerConfig()
+    key, secret = _get_alpaca_creds()
+    _LAST_DEBUG["has_key"] = bool(key)
+    _LAST_DEBUG["has_secret"] = bool(secret)
+    _LAST_DEBUG["last_scan_ts"] = time.time()
+    _LAST_DEBUG["last_error"] = ""
+
+    active_symbols = _fetch_active_us_equities()
+    if not active_symbols:
+        print("[app.universe] missing Alpaca keys or empty assets list")
+        _LAST_DEBUG["bars_symbols_count"] = 0
+        return []
+
+    ranked_candidates = _fetch_snapshots_filtered(active_symbols, cfg)
+    selected_symbols = [sym for sym, _ in ranked_candidates]
+    if not selected_symbols:
+        print("[app.universe] 0 penny candidates matched snapshot filters")
+        _LAST_DEBUG["bars_symbols_count"] = 0
+        return []
+
+    bars_map = _fetch_alpaca_bars_5m(selected_symbols, limit=BARS_LIMIT)
