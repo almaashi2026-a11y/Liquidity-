@@ -51,3 +51,9 @@ services:
         value: "3600"
       - key: BOTTOM_4H_OUTSIDE_COOLDOWN_SEC
         value: "43200"
+      - key: PREMARKET_BREAKOUT_ENABLED
+        value: "true"
+      - key: PREMARKET_BREAKOUT_MAX_EXTENSION_PCT
+        value: "5.0"
+      - key: PREMARKET_BREAKOUT_MIN_VOLUME_ACCEL
+        value: "1.5"
