@@ -45,3 +45,9 @@ services:
         value: "300"
       - key: BOTTOM_4H_MIN_SCORE
         value: "65"
+      - key: BOTTOM_4H_OUTSIDE_MARKET
+        value: "true"
+      - key: BOTTOM_4H_OUTSIDE_INTERVAL_SEC
+        value: "3600"
+      - key: BOTTOM_4H_OUTSIDE_COOLDOWN_SEC
+        value: "43200"
