@@ -30,9 +30,17 @@ try:
 except Exception:
     _HAS_HIDDEN_ACC = False
 
+try:
+    from bottom_accumulation_4h import format_bottom_accumulation_alert, scan_bottom_accumulation
+    _HAS_BOTTOM_ACC_4H = True
+except Exception:
+    _HAS_BOTTOM_ACC_4H = False
+
 PORT = int(os.getenv("PORT", "10000"))
 SCAN_INTERVAL_SEC = int(os.getenv("POLL_INTERVAL_SEC", os.getenv("SCAN_INTERVAL_SEC", "60")))
-SCAN_4H_INTERVAL_SEC = int(os.getenv("SCAN_4H_INTERVAL_SEC", "1800"))
+SCAN_4H_INTERVAL_SEC = int(os.getenv("BOTTOM_4H_INTERVAL_SEC", os.getenv("SCAN_4H_INTERVAL_SEC", "1800")))
+BOTTOM_4H_MAX_SYMBOLS = int(os.getenv("BOTTOM_4H_MAX_SYMBOLS", "300"))
+BOTTOM_4H_MIN_SCORE = float(os.getenv("BOTTOM_4H_MIN_SCORE", "65"))
 MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "200"))
 SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "100"))
 BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "25"))
@@ -62,6 +70,7 @@ _LAST_DEBUG: Dict[str, object] = {
     "market_active": False,
     "session_mode": "CLOSED",
     "bottom_4h_enabled": _HAS_BOTTOM_4H,
+    "bottom_acc_4h_enabled": _HAS_BOTTOM_ACC_4H,
     "penny_flow_enabled": _HAS_PENNY_FLOW,
     "hidden_acc_enabled": _HAS_HIDDEN_ACC,
     "scan_running": False,
@@ -426,198 +435,4 @@ def _run_4h_bottom_scan(
     bars_4h = _fetch_4h_bars(symbols[:150])
     signals = scan_4h_bottoms(bars_4h, min_price=cfg.min_price, max_price=cfg.max_price)
     sent_count = 0
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-    for sig in signals:
-        key = f"{sig.symbol}:{sig.pattern}"
-        if now - _SEEN_4H_ALERTS.get(key, 0) < cfg.alert_cooldown_sec:
-            continue
-        _SEEN_4H_ALERTS[key] = now
-        if send_telegram_fn(format_4h_alert(sig)):
-            sent_count += 1
-    return sent_count
-
-
-def _run_penny_flow_scan(
-    universe: List[Dict],
-    cfg: ScannerConfig,
-    session_mode: str,
-    send_telegram_fn: Callable[[str], bool],
-) -> int:
-    if not _HAS_PENNY_FLOW or not universe:
-        return 0
-    flow_session = session_mode if session_mode in ("PREMARKET", "AFTERHOURS") else "INTRADAY_INFLOW"
-    signals = scan_penny_flow(universe=universe, session=flow_session, cfg=cfg, limit=6)
-    sent_count = 0
-    now = time.time()
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-    for sig in signals:
-        key = f"{sig.session}:{sig.symbol}"
-        if now - _SEEN_FLOW_ALERTS.get(key, 0) < cfg.alert_cooldown_sec:
-            continue
-        _SEEN_FLOW_ALERTS[key] = now
-        if send_telegram_fn(format_flow_alert(sig)):
-            sent_count += 1
-    return sent_count
-
-
-def _run_hidden_acc_scan(
-    universe: List[Dict],
-    cfg: ScannerConfig,
-    send_telegram_fn: Callable[[str], bool],
-) -> int:
-    if not _HAS_HIDDEN_ACC or not universe:
-        return 0
-    signals = scan_hidden_accumulation(
-        universe=universe,
-        min_price=cfg.min_price,
-        max_price=cfg.max_price,
-        limit=6,
-    )
-    sent_count = 0
-    now = time.time()
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-    for sig in signals:
-        key = f"ACC:{sig.symbol}"
-        if now - _SEEN_ACC_ALERTS.get(key, 0) < cfg.alert_cooldown_sec:
-            continue
-        _SEEN_ACC_ALERTS[key] = now
-        if send_telegram_fn(format_accumulation_alert(sig)):
-            sent_count += 1
-    return sent_count
-
-
-def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
-    global _SCAN_RUNNING, _LAST_SCAN_SUMMARY
-    try:
-        market_active, session_mode = _get_us_session_mode()
-        _LAST_DEBUG["market_active"] = market_active
-        _LAST_DEBUG["session_mode"] = session_mode
-        effective_market_open = True if force_alerts else (market_active if ENFORCE_MARKET_HOURS else True)
-        effective_session = session_mode if session_mode != "CLOSED" else "INTRADAY"
-
-        universe = fetch_universe(cfg)
-        sent_count = 0
-
-        sent_flow = 0
-        sent_4h = 0
-        sent_acc = 0
-        if effective_market_open and universe:
-            sent_flow = _run_penny_flow_scan(universe, cfg, effective_session, _send_telegram_text)
-            sent_acc = _run_hidden_acc_scan(universe, cfg, _send_telegram_text)
-            syms = [item["symbol"] for item in universe if item.get("symbol")]
-            sent_4h = _run_4h_bottom_scan(syms, cfg, _send_telegram_text)
-
-        _LAST_SCAN_SUMMARY = (
-            f"Done. Symbols: {len(universe)}, "
-            f"Flow: {sent_flow}, Acc: {sent_acc}, 4H Bottoms: {sent_4h}, session={session_mode}"
-        )
-        print(f"[app.scan] {_LAST_SCAN_SUMMARY}")
-    except Exception as exc:
-        _LAST_SCAN_SUMMARY = f"Error: {exc}"
-        _LAST_DEBUG["last_error"] = str(exc)
-        print(f"[app.scan] {_LAST_SCAN_SUMMARY}")
-    finally:
-        _LAST_DEBUG["last_scan_summary"] = _LAST_SCAN_SUMMARY
-        with _SCAN_LOCK:
-            _SCAN_RUNNING = False
-            _LAST_DEBUG["scan_running"] = False
-
-
-def trigger_async_scan(cfg: Optional[ScannerConfig] = None, force_alerts: bool = False) -> Tuple[bool, str]:
-    global _SCAN_RUNNING
-    cfg = cfg or ScannerConfig.from_env()
-    with _SCAN_LOCK:
-        if _SCAN_RUNNING:
-            return False, "Scan is already running in background. Check /debug in a moment."
-        _SCAN_RUNNING = True
-        _LAST_DEBUG["scan_running"] = True
-
-    t = threading.Thread(target=_execute_scan_job, args=(cfg, force_alerts), daemon=True)
-    t.start()
-    return True, "Scan started in background. Check /debug in ~15-30s."
-
-
-def _send_test_telegram() -> bool:
-    return _send_telegram_text("✅ Test alert from Auto Penny Inflow Bot (free Alpaca feed mode)")
-
-
-def _is_authorized(handler: BaseHTTPRequestHandler) -> bool:
-    expected = os.getenv("ADMIN_TOKEN", "").strip()
-    if not expected:
-        return False
-    supplied = handler.headers.get("X-Admin-Token", "").strip()
-    query = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
-    supplied = supplied or (query.get("token") or [""])[0]
-    return supplied == expected
-
-
-class Handler(BaseHTTPRequestHandler):
-    def _send_text(self, status: int, text: str) -> None:
-        body = text.encode("utf-8")
-        try:
-            self.send_response(status)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-
-    def do_GET(self):
-        cfg = ScannerConfig.from_env()
-        path = self.path.split("?", 1)[0]
-        if path not in ("/", "/health") and not _is_authorized(self):
-            self._send_text(403, "Forbidden: set ADMIN_TOKEN and pass X-Admin-Token header")
-        elif path in ("/", "/health"):
-            self._send_text(200, "OK - Auto Penny Inflow Bot (Free Feed Mode)")
-        elif path == "/scan":
-            started, msg = trigger_async_scan(cfg, force_alerts=False)
-            self._send_text(202 if started else 200, msg)
-        elif path == "/debug":
-            key, secret = _get_alpaca_creds()
-            active, mode = _get_us_session_mode()
-            _LAST_DEBUG["has_key"] = bool(key)
-            _LAST_DEBUG["has_secret"] = bool(secret)
-            _LAST_DEBUG["market_active"] = active
-            _LAST_DEBUG["session_mode"] = mode
-            _LAST_DEBUG["bottom_4h_enabled"] = _HAS_BOTTOM_4H
-            _LAST_DEBUG["penny_flow_enabled"] = _HAS_PENNY_FLOW
-            _LAST_DEBUG["hidden_acc_enabled"] = _HAS_HIDDEN_ACC
-            _LAST_DEBUG["scan_running"] = _SCAN_RUNNING
-            _LAST_DEBUG["last_scan_summary"] = _LAST_SCAN_SUMMARY
-            _data_feed()
-            self._send_text(200, json.dumps(_LAST_DEBUG, ensure_ascii=False, indent=2))
-        elif path == "/test-telegram":
-            ok = _send_test_telegram()
-            self._send_text(200 if ok else 500, f"Telegram test ok={ok}")
-        else:
-            self._send_text(404, "Not Found")
-
-    def log_message(self, format, *args):
-        print(f"[http] {self.address_string()} - {format % args}")
-
-
-def _background_loop(cfg: ScannerConfig) -> None:
-    while True:
-        try:
-            _execute_scan_job(cfg, force_alerts=False)
-        except Exception as exc:
-            print(f"[app.loop] error: {exc}")
-        time.sleep(SCAN_INTERVAL_SEC)
-
-
-def main():
-    cfg = ScannerConfig.from_env()
-    t = threading.Thread(target=_background_loop, args=(cfg,), daemon=True)
-    t.start()
-    time.sleep(1)
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"[app] HTTP server listening on 0.0.0.0:{PORT} (async scan + flow + acc + 4H bottoms)")
-    server.serve_forever()
-
-
-if __name__ == "__main__":
-    main()
+    today = datetime.now(timezone.utc).strftime("%Y-%
