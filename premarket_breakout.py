@@ -98,3 +98,6 @@ def format_premarket_breakout_alert(sig: PremarketBreakoutSignal) -> str:
         f"Price: ${sig.price:.4f}\n"
         f"Premarket High: ${sig.premarket_high:.4f} (+{sig.breakout_pct:.2f}%)\n"
         f"Session VWAP: ${sig.session_vwap:.4f}\n"
+        f"Volume Acceleration: {sig.volume_acceleration:.1f}x\n"
+        "Confirm 5m close, delta and room before entry."
+    )
