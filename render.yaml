@@ -7,8 +7,6 @@ services:
     startCommand: python app.py
     healthCheckPath: /health
     envVars:
-      - key: ALPACA_DATA_URL
-        value: https://data.alpaca.markets
       - key: ALPACA_FEED
         value: iex
       - key: PENNY_MIN_PRICE
@@ -31,3 +29,13 @@ services:
         value: "60"
       - key: ALERT_COOLDOWN_SEC
         value: "900"
+      - key: APCA_API_KEY_ID
+        sync: false
+      - key: APCA_API_SECRET_KEY
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: ADMIN_TOKEN
+        sync: false
