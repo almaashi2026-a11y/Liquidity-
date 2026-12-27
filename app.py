@@ -10,39 +10,7 @@ import urllib.request
 from typing import Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
-import scanner as _scanner
-
-if hasattr(_scanner, "ScannerConfig"):
-    ScannerConfig = _scanner.ScannerConfig
-else:
-    @dataclass
-    class ScannerConfig:
-        min_price: float = 0.08
-        max_price: float = 5.00
-
-if hasattr(_scanner, "Bar5m"):
-    Bar5m = _scanner.Bar5m
-else:
-    @dataclass
-    class Bar5m:
-        open: float
-        high: float
-        low: float
-        close: float
-        volume: float
-        session_date: Optional[str] = None
-
-
-def _fallback_scan_once(universe=None, cfg=None, market_open: bool = True):
-    return []
-
-
-def _fallback_run_loop(*args, **kwargs):
-    return None
-
-
-run_loop = getattr(_scanner, "run_loop", _fallback_run_loop)
-scan_once = getattr(_scanner, "scan_once", _fallback_scan_once)
+from scanner import Bar5m, ScannerConfig
 
 try:
     from bottom_4h import BarOHLCV, format_4h_alert, scan_4h_bottoms
@@ -63,12 +31,12 @@ except Exception:
     _HAS_HIDDEN_ACC = False
 
 PORT = int(os.getenv("PORT", "10000"))
-SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "180"))
+SCAN_INTERVAL_SEC = int(os.getenv("POLL_INTERVAL_SEC", os.getenv("SCAN_INTERVAL_SEC", "60")))
 SCAN_4H_INTERVAL_SEC = int(os.getenv("SCAN_4H_INTERVAL_SEC", "1800"))
 MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "200"))
 SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "100"))
-BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "50"))
-BARS_LIMIT = int(os.getenv("BARS_LIMIT", "40"))
+BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "25"))
+BARS_LIMIT = int(os.getenv("BARS_LIMIT", "10000"))
 INCLUDE_PREMARKET = os.getenv("INCLUDE_PREMARKET", "true").strip().lower() in ("1", "true", "yes")
 ENFORCE_MARKET_HOURS = os.getenv("ENFORCE_MARKET_HOURS", "true").strip().lower() in ("1", "true", "yes")
 
@@ -139,7 +107,7 @@ def _get_alpaca_creds() -> Tuple[str, str]:
 
 
 def _data_feed() -> str:
-    feed = (os.getenv("ALPACA_DATA_FEED") or "iex").strip().lower()
+    feed = (os.getenv("ALPACA_FEED") or os.getenv("ALPACA_DATA_FEED") or "iex").strip().lower()
     if feed not in ("iex", "sip", "otc"):
         feed = "iex"
     _LAST_DEBUG["feed_used"] = feed
@@ -250,13 +218,25 @@ def _fetch_snapshots_filtered(symbols: List[str], cfg: ScannerConfig) -> List[Tu
         for sym, snap in payload.items():
             if not isinstance(snap, dict):
                 continue
-            daily_bar = snap.get("dailyBar") or snap.get("prevDailyBar") or {}
+            daily_bar = snap.get("dailyBar") or {}
+            prev_bar = snap.get("prevDailyBar") or {}
             trade = snap.get("latestTrade") or {}
             price = float(trade.get("p") or daily_bar.get("c") or 0.0)
             vol = float(daily_bar.get("v") or 0.0)
             dollar_vol = price * vol
-            if cfg.min_price <= price <= cfg.max_price:
-                candidates.append((sym.upper(), dollar_vol))
+            prev_close = float(prev_bar.get("c") or 0.0)
+            change_pct = ((price - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
+            session_vwap = float(daily_bar.get("vw") or 0.0)
+            if not (cfg.min_price <= price <= cfg.max_price):
+                continue
+            if change_pct < cfg.min_change_pct:
+                continue
+            if vol < cfg.min_day_volume or dollar_vol < cfg.min_liquidity_usd:
+                continue
+            if cfg.require_above_vwap and session_vwap > 0 and price <= session_vwap:
+                continue
+            rank = min(change_pct, 100.0) * 1_000_000 + min(dollar_vol, 50_000_000)
+            candidates.append((sym.upper(), rank))
 
     candidates.sort(key=lambda x: x[1], reverse=True)
     selected = candidates[:MAX_UNIVERSE_SYMBOLS]
@@ -273,78 +253,60 @@ def _fetch_bars_timeframe(
     headers = _alpaca_headers()
     if not symbols:
         return {}
-
     feed = _data_feed()
     out: Dict[str, List[Bar5m]] = {}
-
     for i in range(0, len(symbols), BARS_BATCH_SIZE):
         batch = symbols[i : i + BARS_BATCH_SIZE]
-        params = urllib.parse.urlencode({
-            "symbols": ",".join(batch),
-            "timeframe": timeframe,
-            "start": start_iso,
-            "limit": str(limit),
-            "adjustment": "raw",
-            "feed": feed,
-        })
-        payload = _http_get_json(
-            f"https://data.alpaca.markets/v2/stocks/bars?{params}",
-            headers,
-            timeout=25,
-        )
-        time.sleep(0.5)
-        if not isinstance(payload, dict):
-            continue
-
-        bars_map = payload.get("bars") or {}
-        for sym, rows in bars_map.items():
-            parsed: List[Bar5m] = []
-            for r in rows or []:
-                ts = str(r.get("t", ""))
-                session_date = ts[:10] if len(ts) >= 10 else None
-                parsed.append(
-                    Bar5m(
-                        open=float(r.get("o", 0.0)),
-                        high=float(r.get("h", 0.0)),
-                        low=float(r.get("l", 0.0)),
-                        close=float(r.get("c", 0.0)),
-                        volume=float(r.get("v", 0.0)),
-                        session_date=session_date,
-                    )
-                )
-            if parsed:
-                out[sym.upper()] = parsed
-
+        page_token = None
+        pages = 0
+        while pages < 20:
+            params_dict = {
+                "symbols": ",".join(batch),
+                "timeframe": timeframe,
+                "start": start_iso,
+                "limit": str(limit),
+                "adjustment": "raw",
+                "feed": feed,
+                "sort": "desc",
+            }
+            if page_token:
+                params_dict["page_token"] = page_token
+            payload = _http_get_json(
+                f"https://data.alpaca.markets/v2/stocks/bars?{urllib.parse.urlencode(params_dict)}",
+                headers,
+                timeout=25,
+            )
+            time.sleep(0.35)
+            if not isinstance(payload, dict):
+                break
+            for sym, rows in (payload.get("bars") or {}).items():
+                parsed = out.setdefault(sym.upper(), [])
+                for r in rows or []:
+                    ts = str(r.get("t", ""))
+                    parsed.append(Bar5m(
+                        open=float(r.get("o", 0.0)), high=float(r.get("h", 0.0)),
+                        low=float(r.get("l", 0.0)), close=float(r.get("c", 0.0)),
+                        volume=float(r.get("v", 0.0)), timestamp=ts,
+                        session_date=ts[:10] if len(ts) >= 10 else None,
+                    ))
+            page_token = payload.get("next_page_token")
+            pages += 1
+            if not page_token:
+                break
+    for sym, bars in out.items():
+        bars.sort(key=lambda b: b.timestamp)
+        out[sym] = bars[-400:]
     return out
 
-
 def _fetch_alpaca_bars_5m(symbols: List[str], limit: int = BARS_LIMIT) -> Dict[str, List[Bar5m]]:
-    bars_5m = _fetch_bars_timeframe(
-        symbols=symbols,
-        timeframe="5Min",
-        limit=limit,
-        start_iso=_iso_days_ago(10),
-    )
+    bars_5m = _fetch_bars_timeframe(symbols=symbols, timeframe="5Min", limit=limit, start_iso=_iso_days_ago(4))
     _LAST_DEBUG["bars_5m_keys"] = len(bars_5m)
-    if bars_5m:
-        _LAST_DEBUG["bars_1d_keys"] = 0
-        print(f"[app.bars] loaded 5Min bars for {len(bars_5m)} symbols")
-        return bars_5m
-
-    print("[app.bars] 5Min empty on free feed; trying 1Day fallback")
-    bars_1d = _fetch_bars_timeframe(
-        symbols=symbols,
-        timeframe="1Day",
-        limit=max(limit, 30),
-        start_iso=_iso_days_ago(45),
-    )
-    _LAST_DEBUG["bars_1d_keys"] = len(bars_1d)
-    print(f"[app.bars] loaded 1Day bars for {len(bars_1d)} symbols")
-    return bars_1d
-
+    _LAST_DEBUG["bars_1d_keys"] = 0
+    print(f"[app.bars] loaded latest 5Min bars for {len(bars_5m)} symbols")
+    return bars_5m
 
 def fetch_universe(cfg: Optional[ScannerConfig] = None) -> List[Dict]:
-    cfg = cfg or ScannerConfig()
+    cfg = cfg or ScannerConfig.from_env()
     key, secret = _get_alpaca_creds()
     _LAST_DEBUG["has_key"] = bool(key)
     _LAST_DEBUG["has_secret"] = bool(secret)
@@ -417,9 +379,10 @@ def _fetch_4h_bars(symbols: List[str], limit: int = 120) -> Dict[str, List["BarO
             "symbols": ",".join(batch),
             "timeframe": "4Hour",
             "start": start_iso,
-            "limit": str(limit),
+            "limit": "10000",
             "adjustment": "raw",
             "feed": feed,
+            "sort": "desc",
         })
         payload = _http_get_json(
             f"https://data.alpaca.markets/v2/stocks/bars?{params}",
@@ -442,7 +405,8 @@ def _fetch_4h_bars(symbols: List[str], limit: int = 120) -> Dict[str, List["BarO
                 for r in (rows or [])
             ]
             if parsed:
-                out[sym.upper()] = parsed
+                parsed.sort(key=lambda b: b.timestamp)
+                out[sym.upper()] = parsed[-limit:]
     return out
 
 
@@ -465,8 +429,8 @@ def _run_4h_bottom_scan(
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     for sig in signals:
-        key = f"{today}:{sig.symbol}:{sig.pattern}"
-        if key in _SEEN_4H_ALERTS:
+        key = f"{sig.symbol}:{sig.pattern}"
+        if now - _SEEN_4H_ALERTS.get(key, 0) < cfg.alert_cooldown_sec:
             continue
         _SEEN_4H_ALERTS[key] = now
         if send_telegram_fn(format_4h_alert(sig)):
@@ -482,21 +446,15 @@ def _run_penny_flow_scan(
 ) -> int:
     if not _HAS_PENNY_FLOW or not universe:
         return 0
-    flow_session = "PREMARKET" if session_mode in ("PREMARKET", "AFTERHOURS") else "INTRADAY_INFLOW"
-    signals = scan_penny_flow(
-        universe=universe,
-        session=flow_session,
-        min_price=cfg.min_price,
-        max_price=cfg.max_price,
-        limit=6,
-    )
+    flow_session = session_mode if session_mode in ("PREMARKET", "AFTERHOURS") else "INTRADAY_INFLOW"
+    signals = scan_penny_flow(universe=universe, session=flow_session, cfg=cfg, limit=6)
     sent_count = 0
     now = time.time()
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     for sig in signals:
-        key = f"{today}:{sig.session}:{sig.symbol}"
-        if key in _SEEN_FLOW_ALERTS:
+        key = f"{sig.session}:{sig.symbol}"
+        if now - _SEEN_FLOW_ALERTS.get(key, 0) < cfg.alert_cooldown_sec:
             continue
         _SEEN_FLOW_ALERTS[key] = now
         if send_telegram_fn(format_flow_alert(sig)):
@@ -522,8 +480,8 @@ def _run_hidden_acc_scan(
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     for sig in signals:
-        key = f"{today}:ACC:{sig.symbol}"
-        if key in _SEEN_ACC_ALERTS:
+        key = f"ACC:{sig.symbol}"
+        if now - _SEEN_ACC_ALERTS.get(key, 0) < cfg.alert_cooldown_sec:
             continue
         _SEEN_ACC_ALERTS[key] = now
         if send_telegram_fn(format_accumulation_alert(sig)):
@@ -541,8 +499,7 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
         effective_session = session_mode if session_mode != "CLOSED" else "INTRADAY"
 
         universe = fetch_universe(cfg)
-        sent = scan_once(universe=universe, cfg=cfg, market_open=effective_market_open)
-        sent_count = len(sent) if isinstance(sent, (list, tuple, set)) else (int(sent) if isinstance(sent, (int, float)) else 0)
+        sent_count = 0
 
         sent_flow = 0
         sent_4h = 0
@@ -554,7 +511,7 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
             sent_4h = _run_4h_bottom_scan(syms, cfg, _send_telegram_text)
 
         _LAST_SCAN_SUMMARY = (
-            f"Done. Symbols: {len(universe)}, 5m Alerts: {sent_count}, "
+            f"Done. Symbols: {len(universe)}, "
             f"Flow: {sent_flow}, Acc: {sent_acc}, 4H Bottoms: {sent_4h}, session={session_mode}"
         )
         print(f"[app.scan] {_LAST_SCAN_SUMMARY}")
@@ -571,7 +528,7 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
 
 def trigger_async_scan(cfg: Optional[ScannerConfig] = None, force_alerts: bool = False) -> Tuple[bool, str]:
     global _SCAN_RUNNING
-    cfg = cfg or ScannerConfig()
+    cfg = cfg or ScannerConfig.from_env()
     with _SCAN_LOCK:
         if _SCAN_RUNNING:
             return False, "Scan is already running in background. Check /debug in a moment."
@@ -587,6 +544,16 @@ def _send_test_telegram() -> bool:
     return _send_telegram_text("✅ Test alert from Auto Penny Inflow Bot (free Alpaca feed mode)")
 
 
+def _is_authorized(handler: BaseHTTPRequestHandler) -> bool:
+    expected = os.getenv("ADMIN_TOKEN", "").strip()
+    if not expected:
+        return False
+    supplied = handler.headers.get("X-Admin-Token", "").strip()
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
+    supplied = supplied or (query.get("token") or [""])[0]
+    return supplied == expected
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send_text(self, status: int, text: str) -> None:
         body = text.encode("utf-8")
@@ -600,9 +567,11 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
-        cfg = ScannerConfig()
+        cfg = ScannerConfig.from_env()
         path = self.path.split("?", 1)[0]
-        if path in ("/", "/health"):
+        if path not in ("/", "/health") and not _is_authorized(self):
+            self._send_text(403, "Forbidden: set ADMIN_TOKEN and pass X-Admin-Token header")
+        elif path in ("/", "/health"):
             self._send_text(200, "OK - Auto Penny Inflow Bot (Free Feed Mode)")
         elif path == "/scan":
             started, msg = trigger_async_scan(cfg, force_alerts=False)
@@ -641,7 +610,7 @@ def _background_loop(cfg: ScannerConfig) -> None:
 
 
 def main():
-    cfg = ScannerConfig()
+    cfg = ScannerConfig.from_env()
     t = threading.Thread(target=_background_loop, args=(cfg,), daemon=True)
     t.start()
     time.sleep(1)
