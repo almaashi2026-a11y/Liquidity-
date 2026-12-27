@@ -39,3 +39,9 @@ services:
         sync: false
       - key: ADMIN_TOKEN
         sync: false
+      - key: BOTTOM_4H_INTERVAL_SEC
+        value: "1800"
+      - key: BOTTOM_4H_MAX_SYMBOLS
+        value: "300"
+      - key: BOTTOM_4H_MIN_SCORE
+        value: "65"
