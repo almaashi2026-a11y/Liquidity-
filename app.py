@@ -41,6 +41,9 @@ SCAN_INTERVAL_SEC = int(os.getenv("POLL_INTERVAL_SEC", os.getenv("SCAN_INTERVAL_
 SCAN_4H_INTERVAL_SEC = int(os.getenv("BOTTOM_4H_INTERVAL_SEC", os.getenv("SCAN_4H_INTERVAL_SEC", "1800")))
 BOTTOM_4H_MAX_SYMBOLS = int(os.getenv("BOTTOM_4H_MAX_SYMBOLS", "300"))
 BOTTOM_4H_MIN_SCORE = float(os.getenv("BOTTOM_4H_MIN_SCORE", "65"))
+BOTTOM_4H_OUTSIDE_MARKET = os.getenv("BOTTOM_4H_OUTSIDE_MARKET", "true").strip().lower() in ("1", "true", "yes")
+BOTTOM_4H_OUTSIDE_INTERVAL_SEC = int(os.getenv("BOTTOM_4H_OUTSIDE_INTERVAL_SEC", "3600"))
+BOTTOM_4H_OUTSIDE_COOLDOWN_SEC = int(os.getenv("BOTTOM_4H_OUTSIDE_COOLDOWN_SEC", "43200"))
 MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "200"))
 SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "100"))
 BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "25"))
@@ -351,88 +354,4 @@ def fetch_universe(cfg: Optional[ScannerConfig] = None) -> List[Dict]:
 
 
 def _send_telegram_text(text: str) -> bool:
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    if not token or not chat_id:
-        print("[app.telegram] missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
-        return False
-
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    data = urllib.parse.urlencode({
-        "chat_id": chat_id,
-        "text": text,
-    }).encode("utf-8")
-    req = urllib.request.Request(url, data=data, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return 200 <= resp.status < 300
-    except Exception as exc:
-        print(f"[app.telegram] send error: {exc}")
-        return False
-
-
-def _fetch_4h_bars(symbols: List[str], limit: int = 120) -> Dict[str, List["BarOHLCV"]]:
-    if not _HAS_BOTTOM_4H or not symbols:
-        return {}
-    headers = _alpaca_headers()
-    if not headers["APCA-API-KEY-ID"] or not headers["APCA-API-SECRET-KEY"]:
-        return {}
-
-    feed = _data_feed()
-    out: Dict[str, List[BarOHLCV]] = {}
-    start_iso = _iso_days_ago(60)
-
-    for i in range(0, len(symbols), 50):
-        batch = symbols[i : i + 50]
-        params = urllib.parse.urlencode({
-            "symbols": ",".join(batch),
-            "timeframe": "4Hour",
-            "start": start_iso,
-            "limit": "10000",
-            "adjustment": "raw",
-            "feed": feed,
-            "sort": "desc",
-        })
-        payload = _http_get_json(
-            f"https://data.alpaca.markets/v2/stocks/bars?{params}",
-            headers,
-            timeout=25,
-        )
-        time.sleep(0.5)
-        if not isinstance(payload, dict):
-            continue
-        for sym, rows in (payload.get("bars") or {}).items():
-            parsed = [
-                BarOHLCV(
-                    open=float(r.get("o", 0.0)),
-                    high=float(r.get("h", 0.0)),
-                    low=float(r.get("l", 0.0)),
-                    close=float(r.get("c", 0.0)),
-                    volume=float(r.get("v", 0.0)),
-                    timestamp=str(r.get("t", "")),
-                )
-                for r in (rows or [])
-            ]
-            if parsed:
-                parsed.sort(key=lambda b: b.timestamp)
-                out[sym.upper()] = parsed[-limit:]
-    return out
-
-
-def _run_4h_bottom_scan(
-    symbols: List[str],
-    cfg: ScannerConfig,
-    send_telegram_fn: Callable[[str], bool],
-) -> int:
-    global _LAST_4H_RUN_TS
-    if not _HAS_BOTTOM_4H or not symbols:
-        return 0
-    now = time.time()
-    if now - _LAST_4H_RUN_TS < SCAN_4H_INTERVAL_SEC:
-        return 0
-    _LAST_4H_RUN_TS = now
-
-    bars_4h = _fetch_4h_bars(symbols[:150])
-    signals = scan_4h_bottoms(bars_4h, min_price=cfg.min_price, max_price=cfg.max_price)
-    sent_count = 0
-    today = datetime.now(timezone.utc).strftime("%Y-%
+    token = os.getenv("TELEGRAM_BOT
