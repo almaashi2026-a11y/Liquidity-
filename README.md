@@ -1,29 +1,67 @@
-# Liquidity — نسخة محسنة
-
-راصد أسهم أمريكية رخيصة متحركة فوق فيواب الجلسة، مع تنبيهات تيليغرام.
-
-## ما تم إصلاحه
-- جلب أحدث شموع 5 دقائق بترتيب تنازلي مع التصفح، ثم إعادة ترتيبها زمنياً.
-- حساب فيواب الجلسة من شموع الجلسة الحالية فقط: بري ماركت، داخل السوق، أو بعد الإغلاق.
-- حساب التغير من إغلاق اليوم السابق، والحجم النسبي من شموع الجلسة، ونسبة شراء تقريبية من موقع الإغلاق داخل الشموع.
-- اشتراط السعر فوق الفيواب عند تفعيل `REQUIRE_ABOVE_VWAP=true`.
-- ربط إعدادات رندر بالكود فعلياً.
-- منع تكرار التنبيه خلال `ALERT_COOLDOWN_SEC` بدل مرة واحدة في اليوم.
-- حماية روابط `/scan` و`/debug` و`/test-telegram` برمز `ADMIN_TOKEN`.
-- إزالة تكرار ملف الماسح الأساسي وجعله ملف إعدادات ونوع شموع.
-
-## متغيرات رندر السرية
-أضفها من لوحة رندر ولا تضعها في جيت هب:
-- `APCA_API_KEY_ID`
-- `APCA_API_SECRET_KEY`
-- `TELEGRAM_BOT_TOKEN`
-- `TELEGRAM_CHAT_ID`
-- `ADMIN_TOKEN`
-
-## ملاحظة البيانات
-بيانات `iex` لا تمثل حجم السوق كاملاً، لذلك الفيواب والحجم النسبي تقريبيان مقارنة ببيانات `sip`. أكد أي تنبيه على شارت 5 دقائق قبل الدخول.
-
-## الاختبار
-```bash
-python -m unittest discover -s tests -v
-```
+services:
+  - type: web
+    name: penny-inflow-telegram-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /health
+    envVars:
+      - key: ALPACA_FEED
+        value: iex
+      - key: PENNY_MIN_PRICE
+        value: "0.15"
+      - key: PENNY_MAX_PRICE
+        value: "10.00"
+      - key: PENNY_MIN_DAY_VOL
+        value: "15000"
+      - key: PENNY_MIN_CHG_PCT
+        value: "8.0"
+      - key: MIN_LIQ_IN_USD
+        value: "5000"
+      - key: MIN_RVOL
+        value: "2.0"
+      - key: MIN_BUY_RATIO
+        value: "0.62"
+      - key: REQUIRE_ABOVE_VWAP
+        value: "true"
+      - key: POLL_INTERVAL_SEC
+        value: "60"
+      - key: ALERT_COOLDOWN_SEC
+        value: "900"
+      - key: APCA_API_KEY_ID
+        sync: false
+      - key: APCA_API_SECRET_KEY
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: ADMIN_TOKEN
+        sync: false
+      - key: BOTTOM_4H_INTERVAL_SEC
+        value: "1800"
+      - key: BOTTOM_4H_MAX_SYMBOLS
+        value: "300"
+      - key: BOTTOM_4H_MIN_SCORE
+        value: "65"
+      - key: BOTTOM_4H_OUTSIDE_MARKET
+        value: "true"
+      - key: BOTTOM_4H_OUTSIDE_INTERVAL_SEC
+        value: "3600"
+      - key: BOTTOM_4H_OUTSIDE_COOLDOWN_SEC
+        value: "43200"
+      - key: PREMARKET_BREAKOUT_ENABLED
+        value: "true"
+      - key: PREMARKET_BREAKOUT_MAX_EXTENSION_PCT
+        value: "5.0"
+      - key: PREMARKET_BREAKOUT_MIN_VOLUME_ACCEL
+        value: "1.5"
+      - key: EXPLOSIVE_ENABLED
+        value: "true"
+      - key: EXPLOSIVE_MIN_VOLUME_EXPLOSION
+        value: "5.0"
+      - key: EXPLOSIVE_MIN_SUPPORT_DELTA
+        value: "5.0"
+      - key: EXPLOSIVE_MAX_EXTENSION_PCT
+        value: "15.0"
