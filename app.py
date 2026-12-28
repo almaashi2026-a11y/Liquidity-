@@ -42,6 +42,12 @@ try:
 except Exception:
     _HAS_PREMARKET_BREAKOUT = False
 
+try:
+    from explosive_momentum import format_explosive_alert, scan_explosive_momentum
+    _HAS_EXPLOSIVE = True
+except Exception:
+    _HAS_EXPLOSIVE = False
+
 PORT = int(os.getenv("PORT", "10000"))
 SCAN_INTERVAL_SEC = int(os.getenv("POLL_INTERVAL_SEC", os.getenv("SCAN_INTERVAL_SEC", "60")))
 SCAN_4H_INTERVAL_SEC = int(os.getenv("BOTTOM_4H_INTERVAL_SEC", os.getenv("SCAN_4H_INTERVAL_SEC", "1800")))
@@ -53,6 +59,11 @@ BOTTOM_4H_OUTSIDE_COOLDOWN_SEC = int(os.getenv("BOTTOM_4H_OUTSIDE_COOLDOWN_SEC",
 PREMARKET_BREAKOUT_ENABLED = os.getenv("PREMARKET_BREAKOUT_ENABLED", "true").strip().lower() in ("1", "true", "yes")
 PREMARKET_BREAKOUT_MAX_EXTENSION_PCT = float(os.getenv("PREMARKET_BREAKOUT_MAX_EXTENSION_PCT", "5.0"))
 PREMARKET_BREAKOUT_MIN_VOLUME_ACCEL = float(os.getenv("PREMARKET_BREAKOUT_MIN_VOLUME_ACCEL", "1.5"))
+EXPLOSIVE_ENABLED = os.getenv("EXPLOSIVE_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+EXPLOSIVE_MIN_VOLUME_EXPLOSION = float(os.getenv("EXPLOSIVE_MIN_VOLUME_EXPLOSION", "5.0"))
+EXPLOSIVE_MIN_SUPPORT_DELTA = float(os.getenv("EXPLOSIVE_MIN_SUPPORT_DELTA", "5.0"))
+EXPLOSIVE_MAX_EXTENSION_PCT = float(os.getenv("EXPLOSIVE_MAX_EXTENSION_PCT", "15.0"))
+APP_VERSION = "explosive-v1"
 MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "200"))
 SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "100"))
 BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "25"))
@@ -70,6 +81,7 @@ _SEEN_4H_ALERTS: Dict[str, float] = {}
 _SEEN_FLOW_ALERTS: Dict[str, float] = {}
 _SEEN_ACC_ALERTS: Dict[str, float] = {}
 _SEEN_PREMARKET_BREAKOUTS: Dict[str, float] = {}
+_SEEN_EXPLOSIVE_ALERTS: Dict[str, float] = {}
 
 _LAST_DEBUG: Dict[str, object] = {
     "has_key": False,
@@ -87,6 +99,8 @@ _LAST_DEBUG: Dict[str, object] = {
     "penny_flow_enabled": _HAS_PENNY_FLOW,
     "hidden_acc_enabled": _HAS_HIDDEN_ACC,
     "premarket_breakout_enabled": _HAS_PREMARKET_BREAKOUT,
+    "explosive_enabled": _HAS_EXPLOSIVE and EXPLOSIVE_ENABLED,
+    "app_version": APP_VERSION,
     "scan_running": False,
     "last_scan_summary": _LAST_SCAN_SUMMARY,
     "last_error": "",
@@ -573,6 +587,37 @@ def _run_premarket_breakout_scan(
     return sent_count
 
 
+def _run_explosive_scan(
+    universe: List[Dict],
+    cfg: ScannerConfig,
+    send_telegram_fn: Callable[[str], bool],
+) -> int:
+    if not EXPLOSIVE_ENABLED or not _HAS_EXPLOSIVE or not universe:
+        return 0
+    signals = scan_explosive_momentum(
+        universe=universe,
+        min_price=cfg.min_price,
+        max_price=cfg.max_price,
+        min_change_pct=cfg.min_change_pct,
+        min_volume_explosion=EXPLOSIVE_MIN_VOLUME_EXPLOSION,
+        min_support_delta=EXPLOSIVE_MIN_SUPPORT_DELTA,
+        max_extension_pct=EXPLOSIVE_MAX_EXTENSION_PCT,
+        min_dollar_volume=cfg.min_liquidity_usd,
+        limit=8,
+    )
+    sent_count = 0
+    now = time.time()
+    today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+    for sig in signals:
+        key = f"EXPLOSIVE:{today}:{sig.symbol}"
+        if now - _SEEN_EXPLOSIVE_ALERTS.get(key, 0) < max(cfg.alert_cooldown_sec, 3600):
+            continue
+        _SEEN_EXPLOSIVE_ALERTS[key] = now
+        if send_telegram_fn(format_explosive_alert(sig)):
+            sent_count += 1
+    return sent_count
+
+
 def _run_penny_flow_scan(
     universe: List[Dict],
     cfg: ScannerConfig,
@@ -640,6 +685,7 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
         sent_4h = 0
         sent_acc = 0
         sent_pm_breakout = 0
+        sent_explosive = 0
         sent_4h = _run_bottom_accumulation_4h_scan(
             cfg,
             _send_telegram_text,
@@ -648,11 +694,12 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
         if effective_market_open and universe:
             sent_pm_breakout = _run_premarket_breakout_scan(universe, cfg, effective_session, _send_telegram_text)
             sent_flow = _run_penny_flow_scan(universe, cfg, effective_session, _send_telegram_text)
+            sent_explosive = _run_explosive_scan(universe, cfg, _send_telegram_text)
             sent_acc = _run_hidden_acc_scan(universe, cfg, _send_telegram_text)
 
         _LAST_SCAN_SUMMARY = (
             f"Done. Symbols: {len(universe)}, "
-            f"Flow: {sent_flow}, Acc: {sent_acc}, 4H Bottom Acc: {sent_4h}, PM Breakout: {sent_pm_breakout}, session={session_mode}"
+            f"Flow: {sent_flow}, Acc: {sent_acc}, 4H Bottom Acc: {sent_4h}, PM Breakout: {sent_pm_breakout}, Explosive: {sent_explosive}, session={session_mode}, version={APP_VERSION}"
         )
         print(f"[app.scan] {_LAST_SCAN_SUMMARY}")
     except Exception as exc:
@@ -725,6 +772,8 @@ class Handler(BaseHTTPRequestHandler):
                 "bottom_4h_candidates": _LAST_DEBUG.get("bottom_4h_candidates", 0),
                 "bottom_accumulation_4h": _HAS_BOTTOM_ACC_4H,
                 "premarket_breakout": _HAS_PREMARKET_BREAKOUT,
+                "explosive_momentum": _HAS_EXPLOSIVE and EXPLOSIVE_ENABLED,
+                "app_version": APP_VERSION,
                 "penny_flow": _HAS_PENNY_FLOW,
                 "hidden_accumulation": _HAS_HIDDEN_ACC,
             }
@@ -744,6 +793,8 @@ class Handler(BaseHTTPRequestHandler):
             _LAST_DEBUG["penny_flow_enabled"] = _HAS_PENNY_FLOW
             _LAST_DEBUG["hidden_acc_enabled"] = _HAS_HIDDEN_ACC
             _LAST_DEBUG["premarket_breakout_enabled"] = _HAS_PREMARKET_BREAKOUT
+            _LAST_DEBUG["explosive_enabled"] = _HAS_EXPLOSIVE and EXPLOSIVE_ENABLED
+            _LAST_DEBUG["app_version"] = APP_VERSION
             _LAST_DEBUG["scan_running"] = _SCAN_RUNNING
             _LAST_DEBUG["last_scan_summary"] = _LAST_SCAN_SUMMARY
             _data_feed()
