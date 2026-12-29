@@ -12,9 +12,9 @@ services:
       - key: PENNY_MIN_PRICE
         value: "0.15"
       - key: PENNY_MAX_PRICE
-        value: "5.00"
+        value: "10.00"
       - key: PENNY_MIN_DAY_VOL
-        value: "500000"
+        value: "20000"
       - key: PENNY_MIN_CHG_PCT
         value: "8.0"
       - key: MIN_LIQ_IN_USD
@@ -57,3 +57,19 @@ services:
         value: "5.0"
       - key: PREMARKET_BREAKOUT_MIN_VOLUME_ACCEL
         value: "1.5"
+      - key: EXPLOSIVE_ENABLED
+        value: "true"
+      - key: EXPLOSIVE_MIN_VOLUME_EXPLOSION
+        value: "5.0"
+      - key: EXPLOSIVE_MIN_SUPPORT_DELTA
+        value: "5.0"
+      - key: EXPLOSIVE_MAX_EXTENSION_PCT
+        value: "15.0"
+      - key: PREMARKET_BEST_ENABLED
+        value: "true"
+      - key: PREMARKET_BEST_INTERVAL_SEC
+        value: "900"
+      - key: PREMARKET_BEST_TOP_N
+        value: "5"
+      - key: PREMARKET_BEST_MIN_SCORE
+        value: "55"
