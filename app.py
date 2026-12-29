@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 import threading
 import time
@@ -48,6 +49,12 @@ try:
 except Exception:
     _HAS_EXPLOSIVE = False
 
+try:
+    from premarket_best import format_premarket_best_digest, scan_premarket_best
+    _HAS_PREMARKET_BEST = True
+except Exception:
+    _HAS_PREMARKET_BEST = False
+
 PORT = int(os.getenv("PORT", "10000"))
 SCAN_INTERVAL_SEC = int(os.getenv("POLL_INTERVAL_SEC", os.getenv("SCAN_INTERVAL_SEC", "60")))
 SCAN_4H_INTERVAL_SEC = int(os.getenv("BOTTOM_4H_INTERVAL_SEC", os.getenv("SCAN_4H_INTERVAL_SEC", "1800")))
@@ -63,7 +70,11 @@ EXPLOSIVE_ENABLED = os.getenv("EXPLOSIVE_ENABLED", "true").strip().lower() in ("
 EXPLOSIVE_MIN_VOLUME_EXPLOSION = float(os.getenv("EXPLOSIVE_MIN_VOLUME_EXPLOSION", "5.0"))
 EXPLOSIVE_MIN_SUPPORT_DELTA = float(os.getenv("EXPLOSIVE_MIN_SUPPORT_DELTA", "5.0"))
 EXPLOSIVE_MAX_EXTENSION_PCT = float(os.getenv("EXPLOSIVE_MAX_EXTENSION_PCT", "15.0"))
-APP_VERSION = "explosive-v1"
+PREMARKET_BEST_ENABLED = os.getenv("PREMARKET_BEST_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+PREMARKET_BEST_INTERVAL_SEC = int(os.getenv("PREMARKET_BEST_INTERVAL_SEC", "900"))
+PREMARKET_BEST_TOP_N = int(os.getenv("PREMARKET_BEST_TOP_N", "5"))
+PREMARKET_BEST_MIN_SCORE = float(os.getenv("PREMARKET_BEST_MIN_SCORE", "55"))
+APP_VERSION = "premarket-best-v1"
 MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "200"))
 SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "100"))
 BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "25"))
@@ -82,6 +93,8 @@ _SEEN_FLOW_ALERTS: Dict[str, float] = {}
 _SEEN_ACC_ALERTS: Dict[str, float] = {}
 _SEEN_PREMARKET_BREAKOUTS: Dict[str, float] = {}
 _SEEN_EXPLOSIVE_ALERTS: Dict[str, float] = {}
+_LAST_PREMARKET_BEST_TS = 0.0
+_LAST_PREMARKET_BEST_SIGNATURE = ""
 
 _LAST_DEBUG: Dict[str, object] = {
     "has_key": False,
@@ -100,6 +113,7 @@ _LAST_DEBUG: Dict[str, object] = {
     "hidden_acc_enabled": _HAS_HIDDEN_ACC,
     "premarket_breakout_enabled": _HAS_PREMARKET_BREAKOUT,
     "explosive_enabled": _HAS_EXPLOSIVE and EXPLOSIVE_ENABLED,
+    "premarket_best_enabled": _HAS_PREMARKET_BEST and PREMARKET_BEST_ENABLED,
     "app_version": APP_VERSION,
     "scan_running": False,
     "last_scan_summary": _LAST_SCAN_SUMMARY,
@@ -272,7 +286,7 @@ def _fetch_snapshots_filtered(symbols: List[str], cfg: ScannerConfig) -> List[Tu
                 continue
             if cfg.require_above_vwap and session_vwap > 0 and price <= session_vwap:
                 continue
-            rank = min(change_pct, 100.0) * 1_000_000 + min(dollar_vol, 50_000_000)
+            rank = min(change_pct, 50.0) * 2.0 + math.log10(max(dollar_vol, 1.0)) * 12.0 + min(vol / 1_000_000.0, 10.0)
             candidates.append((sym.upper(), rank))
 
     candidates.sort(key=lambda x: x[1], reverse=True)
@@ -618,6 +632,40 @@ def _run_explosive_scan(
     return sent_count
 
 
+def _run_premarket_best_scan(
+    universe: List[Dict],
+    cfg: ScannerConfig,
+    session_mode: str,
+    send_telegram_fn: Callable[[str], bool],
+) -> int:
+    global _LAST_PREMARKET_BEST_TS, _LAST_PREMARKET_BEST_SIGNATURE
+    if not PREMARKET_BEST_ENABLED or not _HAS_PREMARKET_BEST or session_mode != "PREMARKET" or not universe:
+        return 0
+    now = time.time()
+    if now - _LAST_PREMARKET_BEST_TS < PREMARKET_BEST_INTERVAL_SEC:
+        return 0
+    signals = scan_premarket_best(
+        universe=universe,
+        min_price=cfg.min_price,
+        max_price=cfg.max_price,
+        min_score=PREMARKET_BEST_MIN_SCORE,
+        limit=max(1, min(PREMARKET_BEST_TOP_N, 5)),
+    )
+    _LAST_DEBUG["premarket_best_count"] = len(signals)
+    _LAST_DEBUG["premarket_best_symbols"] = [sig.symbol for sig in signals]
+    if not signals:
+        _LAST_PREMARKET_BEST_TS = now
+        return 0
+    signature = ",".join(f"{sig.symbol}:{round(sig.score)}" for sig in signals)
+    if signature == _LAST_PREMARKET_BEST_SIGNATURE and now - _LAST_PREMARKET_BEST_TS < PREMARKET_BEST_INTERVAL_SEC * 2:
+        return 0
+    if send_telegram_fn(format_premarket_best_digest(signals)):
+        _LAST_PREMARKET_BEST_TS = now
+        _LAST_PREMARKET_BEST_SIGNATURE = signature
+        return 1
+    return 0
+
+
 def _run_penny_flow_scan(
     universe: List[Dict],
     cfg: ScannerConfig,
@@ -686,6 +734,7 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
         sent_acc = 0
         sent_pm_breakout = 0
         sent_explosive = 0
+        sent_premarket_best = 0
         sent_4h = _run_bottom_accumulation_4h_scan(
             cfg,
             _send_telegram_text,
@@ -693,13 +742,14 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
         )
         if effective_market_open and universe:
             sent_pm_breakout = _run_premarket_breakout_scan(universe, cfg, effective_session, _send_telegram_text)
+            sent_premarket_best = _run_premarket_best_scan(universe, cfg, effective_session, _send_telegram_text)
             sent_flow = _run_penny_flow_scan(universe, cfg, effective_session, _send_telegram_text)
             sent_explosive = _run_explosive_scan(universe, cfg, _send_telegram_text)
             sent_acc = _run_hidden_acc_scan(universe, cfg, _send_telegram_text)
 
         _LAST_SCAN_SUMMARY = (
             f"Done. Symbols: {len(universe)}, "
-            f"Flow: {sent_flow}, Acc: {sent_acc}, 4H Bottom Acc: {sent_4h}, PM Breakout: {sent_pm_breakout}, Explosive: {sent_explosive}, session={session_mode}, version={APP_VERSION}"
+            f"Flow: {sent_flow}, Acc: {sent_acc}, 4H Bottom Acc: {sent_4h}, PM Breakout: {sent_pm_breakout}, Explosive: {sent_explosive}, Premarket Best: {sent_premarket_best}, session={session_mode}, version={APP_VERSION}"
         )
         print(f"[app.scan] {_LAST_SCAN_SUMMARY}")
     except Exception as exc:
@@ -773,6 +823,8 @@ class Handler(BaseHTTPRequestHandler):
                 "bottom_accumulation_4h": _HAS_BOTTOM_ACC_4H,
                 "premarket_breakout": _HAS_PREMARKET_BREAKOUT,
                 "explosive_momentum": _HAS_EXPLOSIVE and EXPLOSIVE_ENABLED,
+                "premarket_best": _HAS_PREMARKET_BEST and PREMARKET_BEST_ENABLED,
+                "premarket_best_symbols": _LAST_DEBUG.get("premarket_best_symbols", []),
                 "app_version": APP_VERSION,
                 "penny_flow": _HAS_PENNY_FLOW,
                 "hidden_accumulation": _HAS_HIDDEN_ACC,
@@ -794,6 +846,7 @@ class Handler(BaseHTTPRequestHandler):
             _LAST_DEBUG["hidden_acc_enabled"] = _HAS_HIDDEN_ACC
             _LAST_DEBUG["premarket_breakout_enabled"] = _HAS_PREMARKET_BREAKOUT
             _LAST_DEBUG["explosive_enabled"] = _HAS_EXPLOSIVE and EXPLOSIVE_ENABLED
+            _LAST_DEBUG["premarket_best_enabled"] = _HAS_PREMARKET_BEST and PREMARKET_BEST_ENABLED
             _LAST_DEBUG["app_version"] = APP_VERSION
             _LAST_DEBUG["scan_running"] = _SCAN_RUNNING
             _LAST_DEBUG["last_scan_summary"] = _LAST_SCAN_SUMMARY
