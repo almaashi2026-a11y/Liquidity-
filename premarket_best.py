@@ -123,6 +123,9 @@ def evaluate_premarket_best(
     min_change_pct: float = 5.0,
     min_dollar_volume: float = 250_000,
     min_share_volume: float = 250_000,
+    min_support_delta: float = 5.0,
+    min_buy_ratio: float = 0.55,
+    require_above_vwap: bool = True,
 ) -> Optional[PremarketBestSignal]:
     ordered = _ordered(bars)
     pm = _premarket_bars(ordered)
@@ -145,7 +148,7 @@ def evaluate_premarket_best(
         return None
 
     vwap = _vwap(pm)
-    if vwap <= 0 or price <= vwap:
+    if vwap <= 0 or (require_above_vwap and price <= vwap):
         return None
     vwap_distance_pct = (price - vwap) / vwap * 100.0
     if vwap_distance_pct > 18.0:
@@ -165,7 +168,7 @@ def evaluate_premarket_best(
         delta10 * 0.45 + range_delta * 0.30 + macro_delta * 0.15 + current_delta * 0.10
     ))
     buy_ratio = max(0.0, min(1.0, 0.5 + delta10 / 200.0))
-    if support_delta < 5.0 or buy_ratio < 0.55:
+    if support_delta < min_support_delta or buy_ratio < min_buy_ratio:
         return None
 
     closes = [float(getattr(b, "close", 0.0) or 0.0) for b in pm]
@@ -251,19 +254,23 @@ def scan_premarket_best(
     min_score: float = 55.0,
     limit: int = 5,
 ) -> List[PremarketBestSignal]:
-    hits: List[PremarketBestSignal] = []
-    for item in universe:
-        symbol = str(item.get("symbol", "")).strip().upper()
-        bars = item.get("bars") or []
-        if not symbol or not bars:
-            continue
-        signal = evaluate_premarket_best(
-            symbol, bars, min_price=min_price, max_price=max_price
-        )
-        if signal and signal.score >= min_score:
-            hits.append(signal)
-    hits.sort(key=lambda x: (x.score, x.dollar_volume), reverse=True)
-    return hits[:limit]
+    def collect(score_floor=None, **kwargs):
+        found = []
+        for item in universe:
+            symbol = str(item.get("symbol", "")).strip().upper()
+            bars = item.get("bars") or []
+            if not symbol or not bars:
+                continue
+            signal = evaluate_premarket_best(symbol, bars, min_price=min_price, max_price=max_price, **kwargs)
+            if signal and signal.score >= (min_score if score_floor is None else score_floor):
+                found.append(signal)
+        found.sort(key=lambda x: (x.score, x.dollar_volume), reverse=True)
+        return found[:limit]
+    hits = collect()
+    if hits:
+        return hits
+    # Fallback: still rank the best available premarket liquidity instead of sending nothing.
+    return collect(score_floor=40.0, min_change_pct=3.0, min_dollar_volume=50_000, min_share_volume=100_000, min_support_delta=0.0, min_buy_ratio=0.50, require_above_vwap=False)
 
 
 def format_premarket_best_digest(signals: List[PremarketBestSignal]) -> str:
