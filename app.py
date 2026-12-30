@@ -74,7 +74,7 @@ PREMARKET_BEST_ENABLED = os.getenv("PREMARKET_BEST_ENABLED", "true").strip().low
 PREMARKET_BEST_INTERVAL_SEC = int(os.getenv("PREMARKET_BEST_INTERVAL_SEC", "900"))
 PREMARKET_BEST_TOP_N = int(os.getenv("PREMARKET_BEST_TOP_N", "5"))
 PREMARKET_BEST_MIN_SCORE = float(os.getenv("PREMARKET_BEST_MIN_SCORE", "55"))
-APP_VERSION = "premarket-best-v1"
+APP_VERSION = "premarket-best-v2-scan-status"
 MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "200"))
 SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "100"))
 BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "25"))
@@ -719,6 +719,10 @@ def _run_hidden_acc_scan(
 
 def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
     global _SCAN_RUNNING, _LAST_SCAN_SUMMARY
+    with _SCAN_LOCK:
+        _SCAN_RUNNING = True
+        _LAST_DEBUG["scan_running"] = True
+        _LAST_DEBUG["scan_started_ts"] = time.time()
     try:
         market_active, session_mode = _get_us_session_mode()
         _LAST_DEBUG["market_active"] = market_active
@@ -735,17 +739,17 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
         sent_pm_breakout = 0
         sent_explosive = 0
         sent_premarket_best = 0
+        if effective_market_open and universe:
+            sent_premarket_best = _run_premarket_best_scan(universe, cfg, effective_session, _send_telegram_text)
+            sent_pm_breakout = _run_premarket_breakout_scan(universe, cfg, effective_session, _send_telegram_text)
+            sent_flow = _run_penny_flow_scan(universe, cfg, effective_session, _send_telegram_text)
+            sent_explosive = _run_explosive_scan(universe, cfg, _send_telegram_text)
+            sent_acc = _run_hidden_acc_scan(universe, cfg, _send_telegram_text)
         sent_4h = _run_bottom_accumulation_4h_scan(
             cfg,
             _send_telegram_text,
             outside_market=not effective_market_open,
         )
-        if effective_market_open and universe:
-            sent_pm_breakout = _run_premarket_breakout_scan(universe, cfg, effective_session, _send_telegram_text)
-            sent_premarket_best = _run_premarket_best_scan(universe, cfg, effective_session, _send_telegram_text)
-            sent_flow = _run_penny_flow_scan(universe, cfg, effective_session, _send_telegram_text)
-            sent_explosive = _run_explosive_scan(universe, cfg, _send_telegram_text)
-            sent_acc = _run_hidden_acc_scan(universe, cfg, _send_telegram_text)
 
         _LAST_SCAN_SUMMARY = (
             f"Done. Symbols: {len(universe)}, "
@@ -758,6 +762,7 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
         print(f"[app.scan] {_LAST_SCAN_SUMMARY}")
     finally:
         _LAST_DEBUG["last_scan_summary"] = _LAST_SCAN_SUMMARY
+        _LAST_DEBUG["scan_completed_ts"] = time.time()
         with _SCAN_LOCK:
             _SCAN_RUNNING = False
             _LAST_DEBUG["scan_running"] = False
@@ -817,6 +822,8 @@ class Handler(BaseHTTPRequestHandler):
                 "market_active": active,
                 "session_mode": mode,
                 "scan_running": _SCAN_RUNNING,
+                "scan_started_ts": _LAST_DEBUG.get("scan_started_ts", 0.0),
+                "scan_completed_ts": _LAST_DEBUG.get("scan_completed_ts", 0.0),
                 "last_scan_summary": _LAST_SCAN_SUMMARY,
                 "candidates_count": _LAST_DEBUG.get("candidates_count", 0),
                 "bottom_4h_candidates": _LAST_DEBUG.get("bottom_4h_candidates", 0),
