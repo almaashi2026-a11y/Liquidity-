@@ -74,7 +74,7 @@ PREMARKET_BEST_ENABLED = os.getenv("PREMARKET_BEST_ENABLED", "true").strip().low
 PREMARKET_BEST_INTERVAL_SEC = int(os.getenv("PREMARKET_BEST_INTERVAL_SEC", "300"))
 PREMARKET_BEST_TOP_N = int(os.getenv("PREMARKET_BEST_TOP_N", "5"))
 PREMARKET_BEST_MIN_SCORE = float(os.getenv("PREMARKET_BEST_MIN_SCORE", "55"))
-APP_VERSION = "liquidity-v11-light-explosive-only"
+APP_VERSION = "liquidity-v12-penny-explosive-only"
 MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "80"))
 SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "500"))
 BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "10"))
@@ -381,7 +381,7 @@ def fetch_universe(cfg: Optional[ScannerConfig] = None) -> List[Dict]:
     except Exception:
         _is_premarket = False
     if len(ranked_candidates) < 80:
-        wide = _fetch_snapshots_filtered(active_symbols, cfg, min_change_pct=3.0, min_day_volume=100_000, min_liquidity_usd=50_000, require_above_vwap=False, max_symbols=80, max_price=20.0)
+        wide = _fetch_snapshots_filtered(active_symbols, cfg, min_change_pct=3.0, min_day_volume=100_000, min_liquidity_usd=50_000, require_above_vwap=False, max_symbols=80, max_price=6.0)
         seen = {sym for sym, _ in ranked_candidates}
         ranked_candidates.extend([(sym, rank) for sym, rank in wide if sym not in seen])
         _LAST_DEBUG["candidates_count"] = len(ranked_candidates)
@@ -781,7 +781,7 @@ def _run_strong_inflow_scan(universe, cfg, send_telegram_fn) -> int:
             continue
         last = bars[-1]
         price = float(getattr(last, "close", 0.0) or 0.0)
-        if not (cfg.min_price <= price <= 10.0):
+        if not (cfg.min_price <= price <= 6.0):
             continue
         session = bars[-78:]
         dollar_vol = sum(float(getattr(b, "close", 0.0) or 0.0) * float(getattr(b, "volume", 0.0) or 0.0) for b in session)
