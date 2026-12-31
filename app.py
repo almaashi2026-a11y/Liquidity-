@@ -74,7 +74,7 @@ PREMARKET_BEST_ENABLED = os.getenv("PREMARKET_BEST_ENABLED", "true").strip().low
 PREMARKET_BEST_INTERVAL_SEC = int(os.getenv("PREMARKET_BEST_INTERVAL_SEC", "300"))
 PREMARKET_BEST_TOP_N = int(os.getenv("PREMARKET_BEST_TOP_N", "5"))
 PREMARKET_BEST_MIN_SCORE = float(os.getenv("PREMARKET_BEST_MIN_SCORE", "55"))
-APP_VERSION = "liquidity-v10-wnw-like-explosive-liquidity"
+APP_VERSION = "liquidity-v10.1-wnw-like-fixed"
 MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "80"))
 SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "500"))
 BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "10"))
@@ -536,7 +536,7 @@ def _fetch_bottom_candidates(cfg: ScannerConfig) -> List[str]:
             price = float(trade.get("p") or daily.get("c") or prev.get("c") or 0.0)
             volume = float(daily.get("v") or prev.get("v") or 0.0)
             dollar_volume = price * volume
-            if not (cfg.min_price <= price <= (cfg.max_price if max_price is None else max_price)):
+            if not (cfg.min_price <= price <= cfg.max_price):
                 continue
             if volume < 250_000 or dollar_volume < 100_000:
                 continue
