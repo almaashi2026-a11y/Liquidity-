@@ -74,7 +74,7 @@ PREMARKET_BEST_ENABLED = os.getenv("PREMARKET_BEST_ENABLED", "true").strip().low
 PREMARKET_BEST_INTERVAL_SEC = int(os.getenv("PREMARKET_BEST_INTERVAL_SEC", "300"))
 PREMARKET_BEST_TOP_N = int(os.getenv("PREMARKET_BEST_TOP_N", "5"))
 PREMARKET_BEST_MIN_SCORE = float(os.getenv("PREMARKET_BEST_MIN_SCORE", "55"))
-APP_VERSION = "liquidity-v12-penny-explosive-only"
+APP_VERSION = "liquidity-v13-alert-symbols-visible"
 MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "80"))
 SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "500"))
 BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "10"))
@@ -603,6 +603,7 @@ def _run_premarket_breakout_scan(
         min_volume_acceleration=PREMARKET_BREAKOUT_MIN_VOLUME_ACCEL,
         limit=10,
     )
+    _LAST_DEBUG["pm_breakout_symbols"] = [sig.symbol for sig in signals]
     sent_count = 0
     now = time.time()
     today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
@@ -955,6 +956,7 @@ class Handler(BaseHTTPRequestHandler):
                 "liquidity_symbols": _LAST_DEBUG.get("premarket_best_symbols", []),
                 "liquidity_breakout_symbols": _LAST_DEBUG.get("liquidity_breakout_symbols", []),
                 "strong_inflow_symbols": _LAST_DEBUG.get("strong_inflow_symbols", []),
+                "pm_breakout_symbols": _LAST_DEBUG.get("pm_breakout_symbols", []),
                 "scan_stage": _LAST_DEBUG.get("scan_stage", ""),
                 "app_version": APP_VERSION,
                 "penny_flow": _HAS_PENNY_FLOW,
