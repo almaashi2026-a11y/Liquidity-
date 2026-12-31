@@ -1,7 +1,7 @@
 """Rank the strongest premarket candidates by liquidity and overall quality."""
 import math
 from dataclasses import dataclass
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from typing import Dict, List, Optional, Sequence
 from zoneinfo import ZoneInfo
 
@@ -56,9 +56,12 @@ def _premarket_bars(bars: Sequence[object]) -> List[object]:
     if not timed or timed[-1][0] is None:
         return ordered
     last_date = timed[-1][0].date()
+    today_et = datetime.now(ET).date()
+    if last_date != today_et:
+        return []
     return [
         b for dt, b in timed
-        if dt is not None and dt.date() == last_date and time(4, 0) <= dt.time() < time(9, 30)
+        if dt is not None and dt.date() == today_et and time(4, 0) <= dt.time() < time(9, 30)
     ]
 
 
@@ -67,7 +70,7 @@ def _previous_close(bars: Sequence[object]) -> float:
     timed = [(_bar_time(b), b) for b in ordered]
     if timed and timed[-1][0] is not None:
         last_date = timed[-1][0].date()
-        prior = [b for dt, b in timed if dt is not None and dt.date() < last_date]
+        prior = [b for dt, b in timed if dt is not None and dt.date() < last_date and time(9, 30) <= dt.time() < time(16, 0)]
         if prior:
             return float(getattr(prior[-1], "close", 0.0) or 0.0)
     return float(getattr(ordered[0], "open", 0.0) or 0.0) if ordered else 0.0

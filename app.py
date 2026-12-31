@@ -74,11 +74,11 @@ PREMARKET_BEST_ENABLED = os.getenv("PREMARKET_BEST_ENABLED", "true").strip().low
 PREMARKET_BEST_INTERVAL_SEC = int(os.getenv("PREMARKET_BEST_INTERVAL_SEC", "300"))
 PREMARKET_BEST_TOP_N = int(os.getenv("PREMARKET_BEST_TOP_N", "5"))
 PREMARKET_BEST_MIN_SCORE = float(os.getenv("PREMARKET_BEST_MIN_SCORE", "55"))
-APP_VERSION = "liquidity-v5-fast-keepalive"
+APP_VERSION = "liquidity-v7-strong-breakouts-keepalive"
 MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "80"))
 SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "500"))
-BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "50"))
-BARS_LIMIT = int(os.getenv("BARS_LIMIT", "1000"))
+BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "10"))
+BARS_LIMIT = int(os.getenv("BARS_LIMIT", "5000"))
 INCLUDE_PREMARKET = os.getenv("INCLUDE_PREMARKET", "true").strip().lower() in ("1", "true", "yes")
 ENFORCE_MARKET_HOURS = os.getenv("ENFORCE_MARKET_HOURS", "true").strip().lower() in ("1", "true", "yes")
 
@@ -93,6 +93,7 @@ _SEEN_FLOW_ALERTS: Dict[str, float] = {}
 _SEEN_ACC_ALERTS: Dict[str, float] = {}
 _SEEN_PREMARKET_BREAKOUTS: Dict[str, float] = {}
 _SEEN_EXPLOSIVE_ALERTS: Dict[str, float] = {}
+_SEEN_LIQUIDITY_BREAKOUTS: Dict[str, float] = {}
 _LAST_PREMARKET_BEST_TS = 0.0
 _LAST_PREMARKET_BEST_SIGNATURE = ""
 
@@ -310,7 +311,7 @@ def _fetch_bars_timeframe(
         batch = symbols[i : i + BARS_BATCH_SIZE]
         page_token = None
         pages = 0
-        while pages < 3:
+        while pages < 5:
             params_dict = {
                 "symbols": ",".join(batch),
                 "timeframe": timeframe,
@@ -730,6 +731,44 @@ def _run_hidden_acc_scan(
     return sent_count
 
 
+def _run_liquidity_breakout_scan(universe, cfg, send_telegram_fn) -> int:
+    """Strong-liquidity breakout: close above prior 20-bar high, volume surge, dollar liquidity."""
+    sent = 0
+    now = time.time()
+    hits = []
+    for item in universe or []:
+        bars = item.get("bars") or []
+        if len(bars) < 30:
+            continue
+        last = bars[-1]
+        price = float(getattr(last, "close", 0.0) or 0.0)
+        if not (cfg.min_price <= price <= max(cfg.max_price, 20.0)):
+            continue
+        prior_high = max(float(getattr(b, "high", 0.0) or 0.0) for b in bars[-21:-1])
+        if prior_high <= 0 or price <= prior_high:
+            continue
+        recent_vol = sum(float(getattr(b, "volume", 0.0) or 0.0) for b in bars[-3:]) / 3.0
+        base_vols = sorted(float(getattr(b, "volume", 0.0) or 0.0) for b in bars[-60:-3] if float(getattr(b, "volume", 0.0) or 0.0) > 0)
+        baseline = base_vols[len(base_vols)//2] if base_vols else 0.0
+        accel = recent_vol / baseline if baseline > 0 else 0.0
+        dollar_vol = sum(float(getattr(b, "close", 0.0) or 0.0) * float(getattr(b, "volume", 0.0) or 0.0) for b in bars[-12:])
+        if accel < 2.0 or dollar_vol < 500_000:
+            continue
+        hits.append((item.get("symbol", ""), price, prior_high, accel, dollar_vol))
+    hits.sort(key=lambda x: x[4], reverse=True)
+    _LAST_DEBUG["liquidity_breakout_symbols"] = [h[0] for h in hits[:5]]
+    for sym, price, prior_high, accel, dollar_vol in hits[:5]:
+        if now - _SEEN_LIQUIDITY_BREAKOUTS.get(sym, 0) < 1800:
+            continue
+        _SEEN_LIQUIDITY_BREAKOUTS[sym] = now
+        text = (f"🚀 اختراق سيولة قوية | {sym}\nالسعر {price:.4f} فوق قمة سابقة {prior_high:.4f}\n"
+                f"تسارع الحجم {accel:.2f}x | سيولة آخر ساعة ${dollar_vol:,.0f}\n"
+                "مراقبة فقط: تأكد إغلاق 5 دقائق فوق المستوى ومتوسط السعر ودلتا داعمة فوق +5% قبل أي دخول.")
+        if send_telegram_fn(text):
+            sent += 1
+    return sent
+
+
 def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
     global _SCAN_RUNNING, _LAST_SCAN_SUMMARY
     with _SCAN_LOCK:
@@ -754,12 +793,14 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
         sent_pm_breakout = 0
         sent_explosive = 0
         sent_premarket_best = 0
+        sent_liquidity_breakout = 0
         if effective_market_open and universe:
             sent_premarket_best = _run_premarket_best_scan(universe, cfg, effective_session, _send_telegram_text)
             sent_pm_breakout = _run_premarket_breakout_scan(universe, cfg, effective_session, _send_telegram_text)
             sent_flow = _run_penny_flow_scan(universe, cfg, effective_session, _send_telegram_text)
             sent_explosive = _run_explosive_scan(universe, cfg, _send_telegram_text)
             sent_acc = _run_hidden_acc_scan(universe, cfg, _send_telegram_text)
+            sent_liquidity_breakout = _run_liquidity_breakout_scan(universe, cfg, _send_telegram_text)
         _LAST_DEBUG["scan_stage"] = "bottom accumulation"
         sent_4h = _run_bottom_accumulation_4h_scan(
             cfg,
@@ -769,7 +810,7 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
 
         _LAST_SCAN_SUMMARY = (
             f"Done. Symbols: {len(universe)}, "
-            f"Flow: {sent_flow}, Acc: {sent_acc}, 4H Bottom Acc: {sent_4h}, PM Breakout: {sent_pm_breakout}, Explosive: {sent_explosive}, Premarket Best: {sent_premarket_best}, session={session_mode}, version={APP_VERSION}"
+            f"Flow: {sent_flow}, Acc: {sent_acc}, 4H Bottom Acc: {sent_4h}, PM Breakout: {sent_pm_breakout}, Explosive: {sent_explosive}, Premarket Best: {sent_premarket_best}, Liquidity Breakout: {sent_liquidity_breakout}, session={session_mode}, version={APP_VERSION}"
         )
         print(f"[app.scan] {_LAST_SCAN_SUMMARY}")
     except Exception as exc:
@@ -849,6 +890,7 @@ class Handler(BaseHTTPRequestHandler):
                 "premarket_best": _HAS_PREMARKET_BEST and PREMARKET_BEST_ENABLED,
                 "premarket_best_symbols": _LAST_DEBUG.get("premarket_best_symbols", []),
                 "liquidity_symbols": _LAST_DEBUG.get("premarket_best_symbols", []),
+                "liquidity_breakout_symbols": _LAST_DEBUG.get("liquidity_breakout_symbols", []),
                 "scan_stage": _LAST_DEBUG.get("scan_stage", ""),
                 "app_version": APP_VERSION,
                 "penny_flow": _HAS_PENNY_FLOW,
@@ -897,7 +939,7 @@ def _keepalive_loop() -> None:
                 print("[app.keepalive] ping ok")
         except Exception as exc:
             print(f"[app.keepalive] {exc}")
-        time.sleep(600)
+        time.sleep(300)
 
 
 def _background_loop(cfg: ScannerConfig) -> None:
