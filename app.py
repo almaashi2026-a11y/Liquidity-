@@ -74,7 +74,7 @@ PREMARKET_BEST_ENABLED = os.getenv("PREMARKET_BEST_ENABLED", "true").strip().low
 PREMARKET_BEST_INTERVAL_SEC = int(os.getenv("PREMARKET_BEST_INTERVAL_SEC", "300"))
 PREMARKET_BEST_TOP_N = int(os.getenv("PREMARKET_BEST_TOP_N", "5"))
 PREMARKET_BEST_MIN_SCORE = float(os.getenv("PREMARKET_BEST_MIN_SCORE", "55"))
-APP_VERSION = "liquidity-v13-alert-symbols-visible"
+APP_VERSION = "liquidity-v14-liquidity-speculator-entry"
 MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "80"))
 SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "500"))
 BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "10"))
@@ -813,16 +813,20 @@ def _run_strong_inflow_scan(universe, cfg, send_telegram_fn) -> int:
         tp1 = max(price + risk * 1.5, breakout * 1.01)
         tp2 = price + risk * 2.5
         tp3 = price + risk * 4.0
-        hits.append((item.get("symbol", ""), price, dollar_vol, accel, delta_pct, vwap, breakout, stop, tp1, tp2, tp3))
+        inflow_est = dollar_vol * max(0.0, min(1.0, 0.5 + delta_pct / 200.0))
+        outflow_est = max(0.0, dollar_vol - inflow_est)
+        spec_score = min(100.0, min(accel, 10.0) * 4.0 + max(0.0, delta_pct) * 1.2 + min(recent_move_pct, 30.0) * 1.0 + min(dollar_vol / 500_000.0, 20.0))
+        hits.append((item.get("symbol", ""), price, dollar_vol, accel, delta_pct, vwap, breakout, stop, tp1, tp2, tp3, inflow_est, outflow_est, spec_score, recent_move_pct))
     hits.sort(key=lambda x: x[2], reverse=True)
     _LAST_DEBUG["strong_inflow_symbols"] = [h[0] for h in hits[:5]]
-    for sym, price, dollar_vol, accel, delta_pct, vwap, breakout, stop, tp1, tp2, tp3 in hits[:5]:
+    for sym, price, dollar_vol, accel, delta_pct, vwap, breakout, stop, tp1, tp2, tp3, inflow_est, outflow_est, spec_score, recent_move_pct in hits[:5]:
         if now - _SEEN_STRONG_INFLOW.get(sym, 0) < 1800:
             continue
         _SEEN_STRONG_INFLOW[sym] = now
-        label = "🔥 سيولة انفجارية مثل WNW" if dollar_vol >= 5_000_000 and delta_pct >= 20.0 else "💧 دخول سيولة قوية"
+        label = "🔥 سيولة + دخول مضارب" if spec_score >= 70 else "💧 دخول سيولة قوية"
         text = (f"{label} | {sym}\nالسعر {price:.4f} | سيولة الجلسة ${dollar_vol:,.0f}\n"
-                f"تسارع الحجم {accel:.2f}x | دلتا تقديرية {delta_pct:+.2f}% | متوسط السعر {vwap:.4f}\n"
+                f"داخلة تقديرية ${inflow_est:,.0f} | خارجة ${outflow_est:,.0f} | صافي ${inflow_est-outflow_est:,.0f}\n"
+                f"قوة المضارب {spec_score:.0f}/100 | تسارع الحجم {accel:.2f}x | دلتا {delta_pct:+.2f}% | حركة ساعة {recent_move_pct:+.2f}% | متوسط السعر {vwap:.4f}\n"
                 f"الاختراق فوق {breakout:.4f} | وقف الخسارة {stop:.4f}\n"
                 f"الأهداف: {tp1:.4f} ثم {tp2:.4f} ثم {tp3:.4f}\n"
                 "مراقبة فقط: لا دخول إلا إغلاق 5 دقائق فوق الاختراق ومتوسط السعر ودلتا داعمة فوق +5%.")
