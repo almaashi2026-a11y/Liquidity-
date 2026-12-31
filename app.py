@@ -74,7 +74,7 @@ PREMARKET_BEST_ENABLED = os.getenv("PREMARKET_BEST_ENABLED", "true").strip().low
 PREMARKET_BEST_INTERVAL_SEC = int(os.getenv("PREMARKET_BEST_INTERVAL_SEC", "300"))
 PREMARKET_BEST_TOP_N = int(os.getenv("PREMARKET_BEST_TOP_N", "5"))
 PREMARKET_BEST_MIN_SCORE = float(os.getenv("PREMARKET_BEST_MIN_SCORE", "55"))
-APP_VERSION = "liquidity-v9-always-awake"
+APP_VERSION = "liquidity-v10-wnw-like-explosive-liquidity"
 MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "80"))
 SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "500"))
 BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "10"))
@@ -245,7 +245,7 @@ def _fetch_active_us_equities() -> List[str]:
     return symbols
 
 
-def _fetch_snapshots_filtered(symbols: List[str], cfg: ScannerConfig, min_change_pct=None, min_day_volume=None, min_liquidity_usd=None, require_above_vwap=None, max_symbols=None) -> List[Tuple[str, float]]:
+def _fetch_snapshots_filtered(symbols: List[str], cfg: ScannerConfig, min_change_pct=None, min_day_volume=None, min_liquidity_usd=None, require_above_vwap=None, max_symbols=None, max_price=None) -> List[Tuple[str, float]]:
     headers = _alpaca_headers()
     if not symbols:
         return []
@@ -280,7 +280,7 @@ def _fetch_snapshots_filtered(symbols: List[str], cfg: ScannerConfig, min_change
             prev_close = float(prev_bar.get("c") or 0.0)
             change_pct = ((price - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
             session_vwap = float(daily_bar.get("vw") or 0.0)
-            if not (cfg.min_price <= price <= cfg.max_price):
+            if not (cfg.min_price <= price <= (cfg.max_price if max_price is None else max_price)):
                 continue
             if change_pct < (cfg.min_change_pct if min_change_pct is None else min_change_pct):
                 continue
@@ -380,12 +380,12 @@ def fetch_universe(cfg: Optional[ScannerConfig] = None) -> List[Dict]:
         _is_premarket = _et_now.weekday() < 5 and 4 <= _et_now.hour < 10 and not (_et_now.hour == 9 and _et_now.minute >= 30)
     except Exception:
         _is_premarket = False
-    if _is_premarket and len(ranked_candidates) < 30:
-        wide = _fetch_snapshots_filtered(active_symbols, cfg, min_change_pct=3.0, min_day_volume=100_000, min_liquidity_usd=50_000, require_above_vwap=False, max_symbols=80)
+    if len(ranked_candidates) < 80:
+        wide = _fetch_snapshots_filtered(active_symbols, cfg, min_change_pct=3.0, min_day_volume=100_000, min_liquidity_usd=50_000, require_above_vwap=False, max_symbols=80, max_price=20.0)
         seen = {sym for sym, _ in ranked_candidates}
         ranked_candidates.extend([(sym, rank) for sym, rank in wide if sym not in seen])
         _LAST_DEBUG["candidates_count"] = len(ranked_candidates)
-        print(f"[app.universe] premarket wide fallback candidates={len(ranked_candidates)}")
+        print(f"[app.universe] wide explosive fallback candidates={len(ranked_candidates)}")
     selected_symbols = [sym for sym, _ in ranked_candidates]
     if not selected_symbols:
         print("[app.universe] 0 penny candidates matched snapshot filters")
@@ -536,7 +536,7 @@ def _fetch_bottom_candidates(cfg: ScannerConfig) -> List[str]:
             price = float(trade.get("p") or daily.get("c") or prev.get("c") or 0.0)
             volume = float(daily.get("v") or prev.get("v") or 0.0)
             dollar_volume = price * volume
-            if not (cfg.min_price <= price <= cfg.max_price):
+            if not (cfg.min_price <= price <= (cfg.max_price if max_price is None else max_price)):
                 continue
             if volume < 250_000 or dollar_volume < 100_000:
                 continue
@@ -818,7 +818,8 @@ def _run_strong_inflow_scan(universe, cfg, send_telegram_fn) -> int:
         if now - _SEEN_STRONG_INFLOW.get(sym, 0) < 1800:
             continue
         _SEEN_STRONG_INFLOW[sym] = now
-        text = (f"💧 دخول سيولة قوية | {sym}\nالسعر {price:.4f} | سيولة الجلسة ${dollar_vol:,.0f}\n"
+        label = "🔥 سيولة انفجارية مثل WNW" if dollar_vol >= 5_000_000 and delta_pct >= 20.0 else "💧 دخول سيولة قوية"
+        text = (f"{label} | {sym}\nالسعر {price:.4f} | سيولة الجلسة ${dollar_vol:,.0f}\n"
                 f"تسارع الحجم {accel:.2f}x | دلتا تقديرية {delta_pct:+.2f}% | متوسط السعر {vwap:.4f}\n"
                 f"الاختراق فوق {breakout:.4f} | وقف الخسارة {stop:.4f}\n"
                 f"الأهداف: {tp1:.4f} ثم {tp2:.4f} ثم {tp3:.4f}\n"
