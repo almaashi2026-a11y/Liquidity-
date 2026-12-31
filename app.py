@@ -74,7 +74,7 @@ PREMARKET_BEST_ENABLED = os.getenv("PREMARKET_BEST_ENABLED", "true").strip().low
 PREMARKET_BEST_INTERVAL_SEC = int(os.getenv("PREMARKET_BEST_INTERVAL_SEC", "300"))
 PREMARKET_BEST_TOP_N = int(os.getenv("PREMARKET_BEST_TOP_N", "5"))
 PREMARKET_BEST_MIN_SCORE = float(os.getenv("PREMARKET_BEST_MIN_SCORE", "55"))
-APP_VERSION = "liquidity-v10.1-wnw-like-fixed"
+APP_VERSION = "liquidity-v11-light-explosive-only"
 MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "80"))
 SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "500"))
 BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "10"))
@@ -781,7 +781,7 @@ def _run_strong_inflow_scan(universe, cfg, send_telegram_fn) -> int:
             continue
         last = bars[-1]
         price = float(getattr(last, "close", 0.0) or 0.0)
-        if not (cfg.min_price <= price <= max(cfg.max_price, 20.0)):
+        if not (cfg.min_price <= price <= 10.0):
             continue
         session = bars[-78:]
         dollar_vol = sum(float(getattr(b, "close", 0.0) or 0.0) * float(getattr(b, "volume", 0.0) or 0.0) for b in session)
@@ -800,7 +800,8 @@ def _run_strong_inflow_scan(universe, cfg, send_telegram_fn) -> int:
         vwap_den = sum(float(getattr(b,"volume",0.0) or 0.0) for b in session)
         vwap = vwap_num / vwap_den if vwap_den > 0 else 0.0
         prior_high = max(float(getattr(b, "high", 0.0) or 0.0) for b in bars[-21:-1])
-        if dollar_vol < 1_000_000 or accel < 2.0 or delta_pct < 5.0 or price <= vwap:
+        recent_move_pct = (price / float(getattr(bars[-13], "close", price) or price) - 1.0) * 100.0 if len(bars) >= 13 else 0.0
+        if dollar_vol < 1_000_000 or accel < 3.0 or delta_pct < 10.0 or price <= vwap or recent_move_pct < 5.0:
             continue
         recent_low = min(float(getattr(b, "low", price) or price) for b in bars[-12:])
         stop = max(min(recent_low, vwap) * 0.985, price * 0.92)
