@@ -74,7 +74,7 @@ PREMARKET_BEST_ENABLED = os.getenv("PREMARKET_BEST_ENABLED", "true").strip().low
 PREMARKET_BEST_INTERVAL_SEC = int(os.getenv("PREMARKET_BEST_INTERVAL_SEC", "300"))
 PREMARKET_BEST_TOP_N = int(os.getenv("PREMARKET_BEST_TOP_N", "5"))
 PREMARKET_BEST_MIN_SCORE = float(os.getenv("PREMARKET_BEST_MIN_SCORE", "55"))
-APP_VERSION = "liquidity-v8-strong-inflow-targets"
+APP_VERSION = "liquidity-v9-always-awake"
 MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "80"))
 SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "500"))
 BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "10"))
@@ -995,13 +995,11 @@ def _keepalive_loop() -> None:
     url = os.getenv("RENDER_EXTERNAL_URL", "https://liquidity-ofhz.onrender.com").rstrip("/") + "/health"
     while True:
         try:
-            active, _mode = _get_us_session_mode()
-            if active:
-                urllib.request.urlopen(url, timeout=15).read()
-                print("[app.keepalive] ping ok")
+            urllib.request.urlopen(url, timeout=15).read()
+            print("[app.keepalive] ping ok always")
         except Exception as exc:
             print(f"[app.keepalive] {exc}")
-        time.sleep(300)
+        time.sleep(240)
 
 
 def _background_loop(cfg: ScannerConfig) -> None:
