@@ -74,7 +74,7 @@ PREMARKET_BEST_ENABLED = os.getenv("PREMARKET_BEST_ENABLED", "true").strip().low
 PREMARKET_BEST_INTERVAL_SEC = int(os.getenv("PREMARKET_BEST_INTERVAL_SEC", "300"))
 PREMARKET_BEST_TOP_N = int(os.getenv("PREMARKET_BEST_TOP_N", "5"))
 PREMARKET_BEST_MIN_SCORE = float(os.getenv("PREMARKET_BEST_MIN_SCORE", "55"))
-APP_VERSION = "liquidity-v7-strong-breakouts-keepalive"
+APP_VERSION = "liquidity-v8-strong-inflow-targets"
 MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "80"))
 SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "500"))
 BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "10"))
@@ -94,6 +94,7 @@ _SEEN_ACC_ALERTS: Dict[str, float] = {}
 _SEEN_PREMARKET_BREAKOUTS: Dict[str, float] = {}
 _SEEN_EXPLOSIVE_ALERTS: Dict[str, float] = {}
 _SEEN_LIQUIDITY_BREAKOUTS: Dict[str, float] = {}
+_SEEN_STRONG_INFLOW: Dict[str, float] = {}
 _LAST_PREMARKET_BEST_TS = 0.0
 _LAST_PREMARKET_BEST_SIGNATURE = ""
 
@@ -769,6 +770,64 @@ def _run_liquidity_breakout_scan(universe, cfg, send_telegram_fn) -> int:
     return sent
 
 
+def _run_strong_inflow_scan(universe, cfg, send_telegram_fn) -> int:
+    """Strong liquidity inflow alert with breakout, stop and three targets."""
+    sent = 0
+    now = time.time()
+    hits = []
+    for item in universe or []:
+        bars = item.get("bars") or []
+        if len(bars) < 40:
+            continue
+        last = bars[-1]
+        price = float(getattr(last, "close", 0.0) or 0.0)
+        if not (cfg.min_price <= price <= max(cfg.max_price, 20.0)):
+            continue
+        session = bars[-78:]
+        dollar_vol = sum(float(getattr(b, "close", 0.0) or 0.0) * float(getattr(b, "volume", 0.0) or 0.0) for b in session)
+        recent_vol = sum(float(getattr(b, "volume", 0.0) or 0.0) for b in bars[-3:]) / 3.0
+        base_vols = sorted(float(getattr(b, "volume", 0.0) or 0.0) for b in bars[-60:-3] if float(getattr(b, "volume", 0.0) or 0.0) > 0)
+        baseline = base_vols[len(base_vols)//2] if base_vols else 0.0
+        accel = recent_vol / baseline if baseline > 0 else 0.0
+        delta_num = delta_den = 0.0
+        for b in bars[-10:]:
+            h = float(getattr(b, "high", 0.0) or 0.0); l = float(getattr(b, "low", 0.0) or 0.0)
+            c = float(getattr(b, "close", 0.0) or 0.0); v = float(getattr(b, "volume", 0.0) or 0.0)
+            weight = ((c - l) / (h - l) * 2.0 - 1.0) if h > l else 0.0
+            delta_num += weight * v; delta_den += v
+        delta_pct = delta_num / delta_den * 100.0 if delta_den > 0 else 0.0
+        vwap_num = sum(((float(getattr(b,"high",0.0) or 0.0)+float(getattr(b,"low",0.0) or 0.0)+float(getattr(b,"close",0.0) or 0.0))/3.0) * float(getattr(b,"volume",0.0) or 0.0) for b in session)
+        vwap_den = sum(float(getattr(b,"volume",0.0) or 0.0) for b in session)
+        vwap = vwap_num / vwap_den if vwap_den > 0 else 0.0
+        prior_high = max(float(getattr(b, "high", 0.0) or 0.0) for b in bars[-21:-1])
+        if dollar_vol < 1_000_000 or accel < 2.0 or delta_pct < 5.0 or price <= vwap:
+            continue
+        recent_low = min(float(getattr(b, "low", price) or price) for b in bars[-12:])
+        stop = max(min(recent_low, vwap) * 0.985, price * 0.92)
+        if stop >= price:
+            stop = price * 0.95
+        risk = max(price - stop, price * 0.02)
+        breakout = max(prior_high, price)
+        tp1 = max(price + risk * 1.5, breakout * 1.01)
+        tp2 = price + risk * 2.5
+        tp3 = price + risk * 4.0
+        hits.append((item.get("symbol", ""), price, dollar_vol, accel, delta_pct, vwap, breakout, stop, tp1, tp2, tp3))
+    hits.sort(key=lambda x: x[2], reverse=True)
+    _LAST_DEBUG["strong_inflow_symbols"] = [h[0] for h in hits[:5]]
+    for sym, price, dollar_vol, accel, delta_pct, vwap, breakout, stop, tp1, tp2, tp3 in hits[:5]:
+        if now - _SEEN_STRONG_INFLOW.get(sym, 0) < 1800:
+            continue
+        _SEEN_STRONG_INFLOW[sym] = now
+        text = (f"💧 دخول سيولة قوية | {sym}\nالسعر {price:.4f} | سيولة الجلسة ${dollar_vol:,.0f}\n"
+                f"تسارع الحجم {accel:.2f}x | دلتا تقديرية {delta_pct:+.2f}% | متوسط السعر {vwap:.4f}\n"
+                f"الاختراق فوق {breakout:.4f} | وقف الخسارة {stop:.4f}\n"
+                f"الأهداف: {tp1:.4f} ثم {tp2:.4f} ثم {tp3:.4f}\n"
+                "مراقبة فقط: لا دخول إلا إغلاق 5 دقائق فوق الاختراق ومتوسط السعر ودلتا داعمة فوق +5%.")
+        if send_telegram_fn(text):
+            sent += 1
+    return sent
+
+
 def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
     global _SCAN_RUNNING, _LAST_SCAN_SUMMARY
     with _SCAN_LOCK:
@@ -794,6 +853,7 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
         sent_explosive = 0
         sent_premarket_best = 0
         sent_liquidity_breakout = 0
+        sent_strong_inflow = 0
         if effective_market_open and universe:
             sent_premarket_best = _run_premarket_best_scan(universe, cfg, effective_session, _send_telegram_text)
             sent_pm_breakout = _run_premarket_breakout_scan(universe, cfg, effective_session, _send_telegram_text)
@@ -801,6 +861,7 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
             sent_explosive = _run_explosive_scan(universe, cfg, _send_telegram_text)
             sent_acc = _run_hidden_acc_scan(universe, cfg, _send_telegram_text)
             sent_liquidity_breakout = _run_liquidity_breakout_scan(universe, cfg, _send_telegram_text)
+            sent_strong_inflow = _run_strong_inflow_scan(universe, cfg, _send_telegram_text)
         _LAST_DEBUG["scan_stage"] = "bottom accumulation"
         sent_4h = _run_bottom_accumulation_4h_scan(
             cfg,
@@ -810,7 +871,7 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
 
         _LAST_SCAN_SUMMARY = (
             f"Done. Symbols: {len(universe)}, "
-            f"Flow: {sent_flow}, Acc: {sent_acc}, 4H Bottom Acc: {sent_4h}, PM Breakout: {sent_pm_breakout}, Explosive: {sent_explosive}, Premarket Best: {sent_premarket_best}, Liquidity Breakout: {sent_liquidity_breakout}, session={session_mode}, version={APP_VERSION}"
+            f"Flow: {sent_flow}, Acc: {sent_acc}, 4H Bottom Acc: {sent_4h}, PM Breakout: {sent_pm_breakout}, Explosive: {sent_explosive}, Premarket Best: {sent_premarket_best}, Liquidity Breakout: {sent_liquidity_breakout}, Strong Inflow: {sent_strong_inflow}, session={session_mode}, version={APP_VERSION}"
         )
         print(f"[app.scan] {_LAST_SCAN_SUMMARY}")
     except Exception as exc:
@@ -891,6 +952,7 @@ class Handler(BaseHTTPRequestHandler):
                 "premarket_best_symbols": _LAST_DEBUG.get("premarket_best_symbols", []),
                 "liquidity_symbols": _LAST_DEBUG.get("premarket_best_symbols", []),
                 "liquidity_breakout_symbols": _LAST_DEBUG.get("liquidity_breakout_symbols", []),
+                "strong_inflow_symbols": _LAST_DEBUG.get("strong_inflow_symbols", []),
                 "scan_stage": _LAST_DEBUG.get("scan_stage", ""),
                 "app_version": APP_VERSION,
                 "penny_flow": _HAS_PENNY_FLOW,
