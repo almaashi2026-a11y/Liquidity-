@@ -58,7 +58,7 @@ except Exception:
 PORT = int(os.getenv("PORT", "10000"))
 SCAN_INTERVAL_SEC = int(os.getenv("POLL_INTERVAL_SEC", os.getenv("SCAN_INTERVAL_SEC", "60")))
 SCAN_4H_INTERVAL_SEC = int(os.getenv("BOTTOM_4H_INTERVAL_SEC", os.getenv("SCAN_4H_INTERVAL_SEC", "1800")))
-BOTTOM_4H_MAX_SYMBOLS = int(os.getenv("BOTTOM_4H_MAX_SYMBOLS", "300"))
+BOTTOM_4H_MAX_SYMBOLS = int(os.getenv("BOTTOM_4H_MAX_SYMBOLS", "100"))
 BOTTOM_4H_MIN_SCORE = float(os.getenv("BOTTOM_4H_MIN_SCORE", "65"))
 BOTTOM_4H_OUTSIDE_MARKET = os.getenv("BOTTOM_4H_OUTSIDE_MARKET", "true").strip().lower() in ("1", "true", "yes")
 BOTTOM_4H_OUTSIDE_INTERVAL_SEC = int(os.getenv("BOTTOM_4H_OUTSIDE_INTERVAL_SEC", "3600"))
@@ -71,14 +71,14 @@ EXPLOSIVE_MIN_VOLUME_EXPLOSION = float(os.getenv("EXPLOSIVE_MIN_VOLUME_EXPLOSION
 EXPLOSIVE_MIN_SUPPORT_DELTA = float(os.getenv("EXPLOSIVE_MIN_SUPPORT_DELTA", "5.0"))
 EXPLOSIVE_MAX_EXTENSION_PCT = float(os.getenv("EXPLOSIVE_MAX_EXTENSION_PCT", "15.0"))
 PREMARKET_BEST_ENABLED = os.getenv("PREMARKET_BEST_ENABLED", "true").strip().lower() in ("1", "true", "yes")
-PREMARKET_BEST_INTERVAL_SEC = int(os.getenv("PREMARKET_BEST_INTERVAL_SEC", "900"))
+PREMARKET_BEST_INTERVAL_SEC = int(os.getenv("PREMARKET_BEST_INTERVAL_SEC", "300"))
 PREMARKET_BEST_TOP_N = int(os.getenv("PREMARKET_BEST_TOP_N", "5"))
 PREMARKET_BEST_MIN_SCORE = float(os.getenv("PREMARKET_BEST_MIN_SCORE", "55"))
-APP_VERSION = "premarket-best-v4-fallback-ranking"
-MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "200"))
-SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "100"))
-BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "25"))
-BARS_LIMIT = int(os.getenv("BARS_LIMIT", "10000"))
+APP_VERSION = "liquidity-v5-fast-keepalive"
+MAX_UNIVERSE_SYMBOLS = int(os.getenv("MAX_UNIVERSE_SYMBOLS", "80"))
+SNAPSHOT_BATCH_SIZE = int(os.getenv("SNAPSHOT_BATCH_SIZE", "500"))
+BARS_BATCH_SIZE = int(os.getenv("BARS_BATCH_SIZE", "50"))
+BARS_LIMIT = int(os.getenv("BARS_LIMIT", "1000"))
 INCLUDE_PREMARKET = os.getenv("INCLUDE_PREMARKET", "true").strip().lower() in ("1", "true", "yes")
 ENFORCE_MARKET_HOURS = os.getenv("ENFORCE_MARKET_HOURS", "true").strip().lower() in ("1", "true", "yes")
 
@@ -262,7 +262,7 @@ def _fetch_snapshots_filtered(symbols: List[str], cfg: ScannerConfig, min_change
             headers,
             timeout=20,
         )
-        time.sleep(0.35)
+        time.sleep(0.1)
         if not isinstance(payload, dict):
             continue
 
@@ -310,7 +310,7 @@ def _fetch_bars_timeframe(
         batch = symbols[i : i + BARS_BATCH_SIZE]
         page_token = None
         pages = 0
-        while pages < 20:
+        while pages < 3:
             params_dict = {
                 "symbols": ",".join(batch),
                 "timeframe": timeframe,
@@ -327,7 +327,7 @@ def _fetch_bars_timeframe(
                 headers,
                 timeout=25,
             )
-            time.sleep(0.35)
+            time.sleep(0.1)
             if not isinstance(payload, dict):
                 break
             for sym, rows in (payload.get("bars") or {}).items():
@@ -350,7 +350,7 @@ def _fetch_bars_timeframe(
     return out
 
 def _fetch_alpaca_bars_5m(symbols: List[str], limit: int = BARS_LIMIT) -> Dict[str, List[Bar5m]]:
-    bars_5m = _fetch_bars_timeframe(symbols=symbols, timeframe="5Min", limit=limit, start_iso=_iso_days_ago(4))
+    bars_5m = _fetch_bars_timeframe(symbols=symbols, timeframe="5Min", limit=limit, start_iso=_iso_days_ago(2))
     _LAST_DEBUG["bars_5m_keys"] = len(bars_5m)
     _LAST_DEBUG["bars_1d_keys"] = 0
     print(f"[app.bars] loaded latest 5Min bars for {len(bars_5m)} symbols")
@@ -522,7 +522,7 @@ def _fetch_bottom_candidates(cfg: ScannerConfig) -> List[str]:
             headers,
             timeout=20,
         )
-        time.sleep(0.35)
+        time.sleep(0.1)
         if not isinstance(payload, dict):
             continue
         for sym, snap in payload.items():
@@ -743,7 +743,9 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
         effective_market_open = True if force_alerts else (market_active if ENFORCE_MARKET_HOURS else True)
         effective_session = session_mode if session_mode != "CLOSED" else "INTRADAY"
 
+        _LAST_DEBUG["scan_stage"] = "fetching liquidity universe"
         universe = fetch_universe(cfg) if effective_market_open else []
+        _LAST_DEBUG["scan_stage"] = "scanning liquidity"
         sent_count = 0
 
         sent_flow = 0
@@ -758,6 +760,7 @@ def _execute_scan_job(cfg: ScannerConfig, force_alerts: bool = False) -> None:
             sent_flow = _run_penny_flow_scan(universe, cfg, effective_session, _send_telegram_text)
             sent_explosive = _run_explosive_scan(universe, cfg, _send_telegram_text)
             sent_acc = _run_hidden_acc_scan(universe, cfg, _send_telegram_text)
+        _LAST_DEBUG["scan_stage"] = "bottom accumulation"
         sent_4h = _run_bottom_accumulation_4h_scan(
             cfg,
             _send_telegram_text,
@@ -845,6 +848,8 @@ class Handler(BaseHTTPRequestHandler):
                 "explosive_momentum": _HAS_EXPLOSIVE and EXPLOSIVE_ENABLED,
                 "premarket_best": _HAS_PREMARKET_BEST and PREMARKET_BEST_ENABLED,
                 "premarket_best_symbols": _LAST_DEBUG.get("premarket_best_symbols", []),
+                "liquidity_symbols": _LAST_DEBUG.get("premarket_best_symbols", []),
+                "scan_stage": _LAST_DEBUG.get("scan_stage", ""),
                 "app_version": APP_VERSION,
                 "penny_flow": _HAS_PENNY_FLOW,
                 "hidden_accumulation": _HAS_HIDDEN_ACC,
@@ -882,6 +887,19 @@ class Handler(BaseHTTPRequestHandler):
         print(f"[http] {self.address_string()} - {format % args}")
 
 
+def _keepalive_loop() -> None:
+    url = os.getenv("RENDER_EXTERNAL_URL", "https://liquidity-ofhz.onrender.com").rstrip("/") + "/health"
+    while True:
+        try:
+            active, _mode = _get_us_session_mode()
+            if active:
+                urllib.request.urlopen(url, timeout=15).read()
+                print("[app.keepalive] ping ok")
+        except Exception as exc:
+            print(f"[app.keepalive] {exc}")
+        time.sleep(600)
+
+
 def _background_loop(cfg: ScannerConfig) -> None:
     while True:
         try:
@@ -895,6 +913,7 @@ def main():
     cfg = ScannerConfig.from_env()
     t = threading.Thread(target=_background_loop, args=(cfg,), daemon=True)
     t.start()
+    threading.Thread(target=_keepalive_loop, daemon=True).start()
     time.sleep(1)
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"[app] HTTP server listening on 0.0.0.0:{PORT} (async scan + flow + acc + 4H bottoms)")
